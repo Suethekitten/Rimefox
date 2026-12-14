@@ -347,6 +347,14 @@ t('设置页：模型获取与测试连接状态、趣味翻译标题有英文',
     translateText('这个接口不提供模型列表，请直接手填模型名。'),
     'This API does not provide a model list; type the model name manually.'
   );
+  assert.equal(
+    translateText('填好 API 地址和 Key 后，点「获取模型列表」获取可用模型；也可以直接手填。'),
+    'Enter the API URL and key, then click Fetch models to load available models; you can also type a model name manually.'
+  );
+  assert.equal(
+    translateText('填好 API 地址和 Key 后，点「获取模型列表」获取可用模型；也可以直接手填模型名。'),
+    'Enter the API URL and key, then click Fetch models to load available models; you can also type a model name manually.'
+  );
 });
 
 t('错误详情：固定消息翻译成英文，服务商原文与技术细节保持原样', () => {
@@ -505,9 +513,14 @@ t('取模型列表不再因 authPaused 静默早退；自动与手动入口仍�
   assert.ok(!/authPaused/.test(body), 'fetchModels() 里不应再有 authPaused 静默早退');
   assert.ok(body.includes('if (!baseUrl || !apiKey)'), '缺少 API 地址 / Key 时的提示应保留');
   assert.ok(body.includes('listModels('), 'fetchModels() 应照常发出只读 GET 取模型列表');
+  assert.ok(body.includes('if (manual !== true) return;'), '自动获取模型列表失败时不应显示错误，只有手动操作才提示');
   assert.ok(options.includes("$('refreshModels').addEventListener('click', () => fetchModels(true))"), '手动「获取模型列表」按钮应仍可用');
-  assert.ok(/fields\.baseUrl\.addEventListener\('input', scheduleModelFetch\)/.test(options));
-  assert.ok(/fields\.apiKey\.addEventListener\('input', scheduleModelFetch\)/.test(options));
+  assert.ok(!options.includes('scheduleModelFetch'), '输入地址或 Key 时不应再自动请求模型列表');
+  assert.ok(/fields\.baseUrl\.addEventListener\('input', onCredentialInput\)/.test(options));
+  assert.ok(/fields\.apiKey\.addEventListener\('input', onCredentialInput\)/.test(options));
+  const inputStart = options.indexOf('function onCredentialInput');
+  const inputBody = options.slice(inputStart, options.indexOf('\n}\n', inputStart));
+  assert.ok(!/fetchModels|listModels/.test(inputBody), '输入地址或 Key 时只清旧列表，不发校验请求');
   assert.ok(/runWhenIdle\(\(\) => fetchModels\(\)\)/.test(options), '打开设置页时应仍会自动获取模型列表');
   // 真正需要鉴权的发送入口没有因此放开：弹窗随手翻译仍在 authPaused 时提前提示；后台鉴权闸门不在本次改动范围
   const popup = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');

@@ -33,9 +33,17 @@ let apiRequests = 0;
 const modelRequests = [];
 // 接下来的 N 个 chat 请求回 401（模拟无效 Key），用来触发真实的全局鉴权暂停。
 let failNextChat = 0;
+// 设成非空时，/v1/models 只接受这个 Bearer Key，用来验证输入错误 Key 不会自动请求、也不提前报错。
+let validModelAuth = '';
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
-    modelRequests.push({ auth: req.headers.authorization || '' });
+    const auth = req.headers.authorization || '';
+    modelRequests.push({ auth });
+    if (validModelAuth && auth !== 'Bearer ' + validModelAuth) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end('{"error":{"message":"Incorrect API key provided: mock-fresh-ke","type":"invalid_request_error","code":"invalid_api_key"}}');
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"fake"}]}'); return;
   }
   if (req.method === 'POST' && req.url === '/v1/chat/completions') {
@@ -358,6 +366,22 @@ try {
     check('authPaused 下输入新 Key 后获取模型列表：不是静默失败，假接口收到新 Key 并显示已获取结果', !!fetched && fetched.hint.cls.indexOf('ok') >= 0, JSON.stringify(fetched || { modelRequests: modelRequests.slice(modelsBefore) }));
     const picker = await evaluate(s, 'document.getElementById("modelToggle").click(); const items=Array.from(document.querySelectorAll("#modelList .picker-item")).map((el) => el.dataset.id); return { items, hint: document.getElementById("modelHint").textContent };');
     check('authPaused 下获取模型列表：模型选择器真的列出了可用模型', picker.items.indexOf('fake') >= 0, JSON.stringify(picker));
+
+    // 输入少一位的错误 Key：不再自动发请求，也不在点「获取模型列表」/「测试连接」前显示错误。
+    await evaluate(s, 'document.getElementById("modelToggle").click(); return true;');
+    validModelAuth = 'mock-fresh-key';
+    const beforeTyping = modelRequests.length;
+    await setText(s, 'apiKey', 'mock-fresh-ke');
+    await sleep(1300); // 超过旧实现的 800ms 自动防抖
+    const typed = await evaluate(s, 'const n=document.getElementById("modelHint"); return { text:n.textContent, cls:n.className };');
+    check('输入不完整 Key：不自动请求模型列表，也不提前显示校验错误', modelRequests.length === beforeTyping && typed.cls.indexOf('bad') < 0 && !/失败|invalid|error/i.test(typed.text), JSON.stringify({ beforeTyping, afterTyping: modelRequests.length, typed }));
+    await evaluate(s, 'document.getElementById("refreshModels").click(); return true;');
+    const manualError = await until(async () => {
+      const n = await evaluate(s, 'const n=document.getElementById("modelHint"); return { text:n.textContent, cls:n.className };');
+      return modelRequests.length > beforeTyping && n.cls.indexOf('bad') >= 0 && /失败|invalid|error/i.test(n.text) ? n : null;
+    }, 8000);
+    check('只有点「获取模型列表」后才显示错误 Key 的失败原因', !!manualError, JSON.stringify({ requests: modelRequests.length, manualError }));
+    validModelAuth = '';
     check('authPaused 回归没有未捕获异常', pageErrors.get(s).length === 0, pageErrors.get(s).join(' | '));
     await closeTarget(page);
   }
