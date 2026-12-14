@@ -894,66 +894,12 @@ copy(JSON.stringify(__DT.inspectTextStyle('异常中文', 20), null, 2))
 
 ---
 
-## 14. 本版技术记录（0.19.2）
+## 14. 本版技术记录（0.19.3）
 
-- **隐私与诊断**。严格复核补传 `inlineMarkers: inlineProtocol`，行内格式切开的邮箱 / 卡号在复核请求前也脱敏；`cache.set` 支持 `{ noDisk: true }`，隐私保护开启时的译文只进内存 / 会话缓存。新增 `lib/stable-hash.js`，AI 精翻与专业上下文的缓存身份改为带版本前缀的摘要，不把标题 / 相邻正文 / 缩写原文放进缓存键。`DT.diagnose` 默认输出 `redacted: true`，URL 只留 origin + pathname，去掉 `text/directText` 预览；设置页复制前再用 `lib/diagnostics.js` 兜底脱敏。仅在页面控制台显式 `DT.diagnose(limit, { raw: true })` 才返回旧版完整字段。隐私说明与英文隐私文档同步。
-- **限流、超时与费用边界**。新增 `lib/retry.js`：解析秒数与 HTTP-date 形式的 `Retry-After`，指数退避加抖动，等待上限 30s；`chat` 使用 180s 绝对 deadline 并限制每次 fetch 的 AbortController 总时长，到点后不可重试；`background.js` 让同一 translate 消息的排队 / 重试 / 思考回退 / 复核共用该 deadline。普通页面 / 阅读器新增独立于字幕的按 tab 请求 / 字符滑窗预算，持久化 `storage.session`，账本读失败时失败关闭；响应新增 `rateLimited` / `retryAfterMs` 与 `rate_limited` / `budget_exhausted` errorCode，内容与字幕对其封存失败单元，不再自动多轮重试；EPUB / PDF 客户端补 190s 超时与限流后冷却。QA 假接口覆盖 429、deadline、预算与阅读器超时；真实服务商 429 与预算耗尽未真人触发。
-- **启停与配置读取**。`content/main.js` 只在首次启用时挂全文档观察器、补扫监听与 URL 轮询，`stopScanning()` 随禁用 / 还原全部停掉并清除计时器；看门狗改为只在运行时存在的 200s 单次计时器。字幕 200ms tick 随字幕开关启停，`DT.onConfig` 晚到也能同步；悬停监听在未启用时直接早退。`credentialVault.read()` 无待提交候选时只开 readonly 事务，有 pending 时才进 readwrite promote；`configStore.get()` 加本地内容探针 + 共享代数缓存，保存 / 暂停 / 恢复 / 存储事件会失效。配置与 Key 的并发语义不变。
-- **英文界面与弹窗**。补齐设置页 / 弹窗 / 欢迎页漏翻和错误详情的英文正则，自动扫描三个扩展页的静态文案；英文目标语言与趣味风格选择框改为单列，状态标题放不下计数胶囊时自动换行，顶栏副标题与悬停磁贴使用短英文。弹窗忙碌按钮改为「停止并还原原文 / Stop & restore original」并断言不被截断。输入地址或 Key 时只作废旧模型列表并清提示，不发请求；自动获取失败不显示错误，手动点「获取模型列表」/「测试连接」才显示失败原因。相关提示文案同步。
-- **验证与验收**。Node 全量检查、`check-selftest.mjs`（两种动画偏好）、真实 Chrome 假接口 E2E（含弹窗真实点击、429 失败可见且不自动重试、隐私不落盘、英文布局、鉴权暂停后手动获取模型）全过；`e2e-reader.mjs`、`e2e-pdf-reader.mjs` 全过。真实 Edge 手工验收：Yahoo Japan 长文滚动补翻 / 还原重开 / 悬停对照、错误 Key 仅测试连接后报错、修正 Key 保存后免刷新恢复、隐私保护随手翻译假邮箱还原、YouTube 与 B 站双语字幕、关闭扩展字幕后原生字幕恢复、页面诊断 JSON 脱敏。真实 429、严格复核 PII、超时 / 预算故障注入仍只有假接口 / 单测证据。
-
-### 0.19.1 记录
-
-- **划词合成事件守卫（审计 P1-1）**。`content/selection.js` 的全部用户手势入口统一加 `isTrusted` 守卫：「译」小按钮 click、document mouseup（含「选中即翻」的付费路径）、气泡本体的点击复制、复制 / 置顶 / 加术语三个胶囊、术语表单 input 的 Enter、保存 / 覆盖按钮。合成事件一律静默忽略，口径与 main.js 快捷键守卫（QA F5）一致。胶囊 Enter/Space 的无障碍路径：keydown 先过真按键守卫，再自己派发合成 click，用闭包变量 `keyboardTarget` 只放行这条 click 的原目标——页面脚本伪造不了闭包，把合成事件重定向到别的元素不通过。closed shadow 重构与普通 translate 路径的预算闸门本轮不做，另行排期。回归：`test/selection-gesture.test.mjs` 在假页面逐入口断言合成 mouseup / 合成 click「译」/ 合成点击胶囊 / 改写 input `.value` 后合成保存与覆盖 / 合成 Enter 全部不产生 `translate` 或 `glossary:add`，真手势路径不回归坏。
-- **Edge 商店域排除（P2-1）**。`manifest.json` 的 `exclude_matches` 与 `background.js` `ensureInjected` 的域判定两处一致补 `*://microsoftedge.microsoft.com/*`；注入清单一致性测试只对文件列表，不涉及域名。
-- **PRIVACY 字幕缓存措辞对齐（P2-2）**。改为「哔哩哔哩按字幕内容（内容键 `subtitle-v1:content`）、YouTube 按视频与轨道，仍仅在会话内、不落盘」，`PRIVACY.md` 与 `docs/privacy.en.md` 同步，实现不动。
-- **EPUB 外链修复（P2-3）**。`lib/reader/sanitize.js` 的 `link()` 对带 scheme 的 href（https / mailto 等）直接走外链分支（原 href + `target="_blank"` + `rel`）；此前 `resolveHref` 把 host 段当路径拼出非空 `sectionHref`，外链落成 `href="#"`。txt / markdown 的 textAnchor 锚点路径不变。`test/reader-smoke.html` 补 https 与 mailto 两条断言。**验收后加固（`ff0fef4`）**：外链 scheme 收成 `http/https/mailto` 白名单——原实现放行除 `javascript:`/`data:` 外任意 scheme，恶意 EPUB 可借自定义协议链接在点击时唤起本机 handler；白名单外回落内部 inert 分支（`href="#"`），smoke 补「未知 scheme 保持 inert」断言。
-- **术语表 CSV 公式转义（P2-4）**。`lib/glossary.js` 的 `csvCell` 对以 `= + - @` 开头的单元格加 `'` 前缀；`test/glossary.test.mjs` 断言转义生效。导入端不剥 `'`（本轮只做导出侧，往返原样保留前缀）。
-- **验证**。`for f in test/*.test.mjs` 全绿（新增 selection-gesture 7 条）；离线自检 270/270（两种动画偏好）；`test/reader-smoke.html` 无头 Chrome 全过。scheme 白名单加固后复跑：单测 241 过 0 失败、自检双模式 270/270、smoke PASS（含未知 scheme 断言）。CI `2e8c18c` 的 macos 偶发误报经 re-run（attempt 2）转绿。未验收：真实浏览器里的划词真人路径（维护者 UAT 后再发）。
-
-### 0.19.0 记录
-
-- **PDF 校订与导出**。校订独立保存于阅读器本地库，按原文段落定位，阅读、版式预览与打印共用校订后的译文。导出默认复用已保存的译文，可选择补译并检查原文回退。两种排版与数据边界见 [PDF 维护交接](docs/PDF-HANDOFF.md#编辑和导出译文)。
-- **网页扫描与浮层**。网页采集使用可恢复的遍历位置分片推进，浮层打开后走现有增量队列。同步收集入口继续用于阅读器和自检。见 [翻译引擎交接](docs/TRANSLATION-ENGINE-HANDOFF.md)。
-- **站点补译范围**。补译选择器与排除规则一起应用。组件与 HTTP(S) 嵌入文档按主页面的站点规则开启，切换显示模式与还原由主页面同步到嵌入文档。见 [站点规则示例](docs/SHADOW-DOM-ADAPTER.md#站点规则示例)。
-- **字幕布局与 B 站身份**。字幕布局按播放器所在主机保存，位置与宽度按播放器比例记录，字号使用像素。调布局不触发翻译。B 站将 av 与 BV 统一到同一视频身份，并保留分 P 的 cid。复用算法的出处和许可见 [第三方声明](THIRD-PARTY-NOTICES.md#bilibili-thread-ripper)。
-- **验证**。Node 单测、DOM 自检、假服务的 Chrome 网页和 PDF 回归覆盖浮层、封闭组件、跨域嵌入页导航、字幕编辑以及校订后导出的实际 PDF。YouTube 在线视频用假翻译接口核对了字幕显示、布局入口和缓存。OCR 宿主版本沿用此前的预览版。
-
-### 0.18.0 记录
-
-- **PDF 版式预览改为按块判定**：`pageBlocks` 的每个块带自己的定位行与方向，`layoutRect` 把文字坐标投影到实际视口并给出旋转框；一处旋转或斜排文字只影响它自己，页面 `/Rotate` 与文字旋转分别合成。90°／270° 的块按框中心旋转覆盖层，旋转框与其他块外框相交时两边都保留原文；斜排、原生竖排保留原文。实现与限制见 [PDF 维护交接](docs/PDF-HANDOFF.md#版式译文预览)。
-- **目录页**：无点线目录靠目录标题，或「左侧章号 + 标题 + 右侧对齐页码」的连续条目识别；条目只送标题，章号和页码从原文拼回，右栏页码单独右对齐。目录条目的缓存原文从整条变成标题，升级后这些条目首次翻译不命中旧缓存。
-- **未放入版式的提示**：`reader/pdf-layout.js` 的 `layoutNoticeText` 生成「已替换 / 保留原文（原因）/ 尚未翻译」，`noTranslate` 的页码和公式不计入；提示和「查看本页完整译文」在页标题下、两张页图上方（`reader.css` 把版式模式的页图放到网格第 4 行），未放入的段落带 `data-layout-skip`。`data-layout-skips` 计数不变。
-- **图片多的页面**：识别逻辑未改；新增合成样本 `layout-figure.pdf` 固定现有行为（图注、短正文、竖排署名、纯色色带栏目名进入版式，压在图上的文字因背景检查保留原文，纯数字页码不送翻）。`dropMarginLines` 对上下 6% 边带小字的过滤未放宽，原因见 PDF 维护交接。
-- **TXT 分章**：`lib/reader/text.js` 的 `isChapterHeading` 识别整行章节标题，`plainTextBlocks` 在命中两处以上时把标题输出为 `h2` 块并进目录。书库里的 TXT 每次打开都重新解析，带章节标题的旧书分节会变：已存的阅读进度可能落到别处，这些书的译文缓存（键含节）需要重新请求。
-- **阅读器界面语言**：`applyUiLang` 在读到配置后调用 `applyI18n`；`lib/i18n.js` 增加「跳过区域里的界面岛」（`data-i18n-skip` 内只翻 `data-i18n`），观察器对新增节点和文字变化用同一规则；模式替换允许函数。约定见 §4.6。
-- **字体上限**：`READER_LIMITS.maxFontBytes`（64 MB），提示文字随常量显示。
-- **YouTube 人工中文字幕**：`subs.unitsOf` 对 `zh*` 轨道不再按句末标点合并，每条字幕保留原始起止时间（中文人工字幕常省略句末标点，合并后一条显示几十秒）。自动字幕和其他语言不变。
-- **验证**：macOS + Chrome 157 本机跑 Node 全量用例、离线自检、`e2e-reader`、`e2e-pdf-reader`、`e2e-extension`、`e2e-session-keys`、`e2e-options-save`。CI（提交 `dcf3e54`）的 browser 任务在 Ubuntu / macOS / Windows 的 Chrome 与 Edge 上跑了自检、阅读器与 PDF E2E，全部通过；System OCR preview checks 通过（macOS 两种架构含 Chrome / Edge OCR E2E，Windows 构建、倾斜识别与安装器）。**未验收**：真实 PDF（交接里点名的样本不在本机）；Windows 上浏览器与 OCR 宿主的端到端（CI 只跑宿主与安装器）。
-- **原生组件**：沿用 [0.17.5 Windows OCR](https://github.com/Suethekitten/Rimefox/releases/tag/v0.17.5) 和 [0.17.2 macOS OCR](https://github.com/Suethekitten/Rimefox/releases/tag/v0.17.2) 附件，本版没有改动组件。
-
-### 0.17.6 记录
-
-- **字幕费用保护**：只有成功读取且没有账本时才从零计量。单标签页或全局账本读取失败时，保留已有缓存和在途结果，拒绝本次新的字幕模型请求。失败的读取 Promise 会从内存中移除，后续请求可以重读；字幕运行时按普通失败退避，额度耗尽时仍走现有暂停机制。
-- **回归**：`test/subtitle-budget-pipeline.test.mjs` 注入单标签页和全局读取故障。真实 Chrome 的 `node tools/e2e-extension.mjs --bilibili-only` 使用假接口，验证故障期间零 HTTP、恢复后沿用原计数。
-- **欢迎页**：文档阅读、密钥和设置步骤按现有产品行为说明，隐私链接随界面语言更新。审计中的内部整理与验证见 [0.17.5 审计记录](docs/archive/2026-11-07-conservative-audit.md)。
-
-### 0.17.5 记录
-
-- **Windows OCR 组件 0.2.0-preview.2**：两处连接器修复进入实际二进制——倾斜扫描件按 `OcrResult.TextAngle` 绕图像中心把每个单词框转回原图坐标再求外接矩形；安装器在 MSIX 重定向的 `%LOCALAPPDATA%` / HKCU 下自检并停止。组件源码提交 `5c909909`，输入摘要 `9ed084b0f6eeb612de31b8a7ed3e5f11223a07e63e0e7d5b01dcf6d715fb71ac`；Windows x64 自包含单文件（未签名），`--diagnose` 报 `0.2.0-preview.2`、`apiStatus: ready`、`en-US` / `zh-Hans-CN`。
-- **组件包**：`tools/package-ocr-preview.mjs --platform windows` 生成 `Rimefox-OCR-0.2.0-preview.2-windows-x64.zip`（36,697,008 字节，SHA-256 `62b86ebcb6314480f131d0a7103d6281c12d4a4e253b5218d35f38f706f7c7db`，解压 93,050,372 字节），`preview.json` 为 `publisherSignature: not-verified`、`dirtyWorktree: false`。
-- **扩展元数据**：`lib/ocr/feature.js` 的 Windows 入口指向 v0.17.5 附件并写入实际 SHA-256、下载字节与解压字节；macOS 入口保持 v0.17.2。`tools/package-ocr-experience.mjs` 的默认组件路径同步到 preview.2。
-- **发布方式**：Windows 组件 ZIP 不提交到 `release-assets/ocr/`（避免 36 MB 二进制进仓库），Release 工作流按 `tools/ocr-release-assets.mjs` 的规则保留草稿，由维护者上传独立组件与 Windows 体验包后公开。体验包用 `tools/package-ocr-experience.mjs --component <ZIP>` 生成，内含扩展 ZIP、组件 ZIP、其 `.sha256` 和「安装说明.md」。
-- **验证**：`RIMEFOX_REQUIRE_NATIVE=1 node test/ocr-native-host.test.mjs` 6/6；`node tools/ocr-release-assets.mjs v0.17.5` 报 `draft: true`（Windows 待上传）；体验包生成器校验组件来源、扩展版本与下载元数据。未签名；干净机器、MOTW / SmartScreen、Windows ARM64 仍未验收。
-- **仍是预览**：签名继续推迟；已安装 preview.1 的用户不会自动更新，需要重新下载安装。
-
-### 0.17.4 记录
-
-- **设置页保存途中的改动**：所有写配置的入口经 `queueSave()` 串行，轮到时才按最新表单算补丁；应答回来由 `settleSaved(saved, base)` 收尾，等待期间表单没变才整页回填，变了只挪已保存基线、途中改动保持未保存。保存在途时忽略 `watchConfig` 的外部更新。实现与边界见 §4.7「保存途中的改动」。
-- **扩展页读写配置限时**：`lib/config.js` 的 `configRequest()`：读每次 4 s、最多 3 次退避重试；保存只发一次、15 s 超时、不重试。失败时 `init()` 记 `data-options-init-error` 并在保存岛提示。见 §4.7「读写超时」。
-- **外部改动不丢**：读配置有了时限后，`watchConfig()` 的读取失败不再静默放弃：按 1 / 2 / 4 / 8 s 退避重读，新的存储变化重新排队，扩展重载则停止（`test/watch-config.test.mjs`）。起因：推送 0.17.4 后 CI 的 Ubuntu Edge 在会话 Key E2E 中「界面语言没有切换」（外部写入 uiLang 后设置页没收到），本机未复现。
-- **测试**：新增 `test/config-request.test.mjs`（超时、重试次数、保存不重试）与 `tools/e2e-options-save.mjs`（真实 Chrome + 假 API，扣住保存应答 / 丢弃读请求；修复前 8/22，修复后 22/22，zh、en），后者加入 `checks.mjs browser`，并同步加入 `release.yml` 与 `ocr-preview.yml` 的 push 路径（见 §11 发版步骤 7）。
-- **验证（macOS，Chrome 157）**：见本版提交说明。未测：Edge、Windows（仅 CI）。
+- 隐私还原只接受本段占位符。其他段落的占位符或缺少应有占位符的空回复均按失败处理，保护同批其他段落。
+- 脱敏按文本特征跳过无关识别器，行内原文自检复用解析结果，AI 上下文摘要按批计算。缓存读取统一校验规范换行后的译文。
+- 管线测试直接等待缓存写入，浏览器测试验证自动落盘。链接语序的直接渲染检查由自检页统一执行。英文设置测试通过表单选择语言，重启后核对语言是否保留。
+- 开发分支推送仅运行 Linux 检查，PR、主分支、标签与手动检查保留三平台矩阵。
 
 ## 15. 专业翻译引擎
 
