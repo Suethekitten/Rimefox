@@ -484,6 +484,7 @@ t('设置页 / 弹窗：其余动态状态文案按模式翻译', () => {
 t('弹窗：busy 停止文案准确表达「停止并还原原文」；失败原因详情翻译', () => {
   assert.equal(translateText('停止并还原原文'), 'Stop & restore original');
   assert.equal(translateText('双语对照翻译 · Rimefox'), 'Bilingual translator');
+  assert.equal(translateText('随手翻译：粘贴或输入文字…'), 'Paste or type text…');
   assert.equal(
     translateText('失败原因：') + translateText('接口鉴权失败，翻译已暂停；请在设置中更新密钥或测试连接。'),
     'Last error: API authentication failed, so translation is paused. Update the key or test the connection in settings.'
