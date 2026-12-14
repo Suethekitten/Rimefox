@@ -29,8 +29,13 @@ async function until(fn, timeout = 15000) {
 }
 
 let apiRequests = 0;
+// 模型列表 GET：记录每次请求的 Authorization，供「鉴权暂停后还能不能取模型列表」回归使用。
+const modelRequests = [];
+// 接下来的 N 个 chat 请求回 401（模拟无效 Key），用来触发真实的全局鉴权暂停。
+let failNextChat = 0;
 const server = http.createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
+    modelRequests.push({ auth: req.headers.authorization || '' });
     res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"fake"}]}'); return;
   }
   if (req.method === 'POST' && req.url === '/v1/chat/completions') {
@@ -38,6 +43,12 @@ const server = http.createServer((req, res) => {
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
       apiRequests += 1;
+      if (failNextChat > 0) {
+        failNextChat -= 1;
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end('{"error":{"message":"Incorrect API key provided: mock-invalid-key","type":"invalid_request_error","code":"invalid_api_key"}}');
+        return;
+      }
       const body = JSON.parse(raw);
       const texts = JSON.parse(body.messages.at(-1).content);
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -308,6 +319,46 @@ try {
     await clickSave(s);
     check('之后保存：改动写入配置', !!await until(async () => (await storedConfig(s)).theme === theme && (await formState(s)).dirty === 'false', 5000));
     check('其它入口没有未捕获异常', pageErrors.get(s).length === 0, pageErrors.get(s).join(' | '));
+    await closeTarget(page);
+  }
+
+  console.log('\n[鉴权暂停后输入新 Key / 获取模型列表不再静默]');
+  {
+    const page = await openOptions();
+    const s = page.session;
+    if (!await until(() => ready(s))) throw new Error('Options not ready');
+    // 先保存指向假接口的错误 Key，再点「测试连接」拿到真实 401 → 后台进入全局鉴权暂停。
+    await setText(s, 'baseUrl', ORIGIN + '/v1');
+    await setText(s, 'apiKey', 'mock-invalid-key');
+    await setText(s, 'model', 'fake');
+    if (!await until(() => saveEnabled(s), 5000)) throw new Error('Invalid-key form did not become dirty');
+    await clickSave(s);
+    if (!await until(async () => await savedShown(s) && !(await saveEnabled(s)), 5000)) throw new Error('Invalid-key form did not save: ' + JSON.stringify(await formState(s)));
+    failNextChat = 1;
+    await evaluate(s, 'document.getElementById("testResult").textContent=""; document.getElementById("test").click(); return true;');
+    const trusted = () => evaluate(s, 'return chrome.runtime.sendMessage({type:"config:trustedGet"}).then((r) => (r && r.config) || {})');
+    const paused = await until(async () => {
+      const cfg = await trusted();
+      const authStatus = await evaluate(s, 'return document.getElementById("authStatus").textContent');
+      const testResult = await evaluate(s, 'return document.getElementById("testResult").textContent');
+      return cfg.authPaused === true && /鉴权失败|authentication/i.test(authStatus) ? { authPaused: cfg.authPaused, authStatus, testResult } : null;
+    }, 15000);
+    check('设置页：真实 401 测试连接后进入全局鉴权暂停并显示暂停提示', !!paused && /暂停|paused/i.test(paused.authStatus), JSON.stringify(paused));
+    await sleep(500); // 等暂停触发的 watchConfig 回填结束，避免把下面输入的新 Key 冲掉
+
+    // 暂停状态下不保存，只在表单里填新 Key 并点「获取模型列表」：必须照常发出只读 GET，并把结果/错误显示出来。
+    const modelsBefore = modelRequests.length;
+    await setText(s, 'apiKey', 'mock-fresh-key');
+    await evaluate(s, 'document.getElementById("refreshModels").click(); return true;');
+    const fetched = await until(async () => {
+      const fresh = modelRequests.slice(modelsBefore).filter((one) => one.auth === 'Bearer mock-fresh-key');
+      const hint = await evaluate(s, 'const n=document.getElementById("modelHint"); return { text:n.textContent, cls:n.className };');
+      return fresh.length > 0 && /已获取 1 个模型|Loaded 1 models/.test(hint.text) ? { fresh: fresh.length, hint } : null;
+    }, 10000);
+    check('authPaused 下输入新 Key 后获取模型列表：不是静默失败，假接口收到新 Key 并显示已获取结果', !!fetched && fetched.hint.cls.indexOf('ok') >= 0, JSON.stringify(fetched || { modelRequests: modelRequests.slice(modelsBefore) }));
+    const picker = await evaluate(s, 'document.getElementById("modelToggle").click(); const items=Array.from(document.querySelectorAll("#modelList .picker-item")).map((el) => el.dataset.id); return { items, hint: document.getElementById("modelHint").textContent };');
+    check('authPaused 下获取模型列表：模型选择器真的列出了可用模型', picker.items.indexOf('fake') >= 0, JSON.stringify(picker));
+    check('authPaused 回归没有未捕获异常', pageErrors.get(s).length === 0, pageErrors.get(s).join(' | '));
     await closeTarget(page);
   }
 } catch (err) {

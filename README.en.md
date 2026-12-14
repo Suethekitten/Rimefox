@@ -60,7 +60,7 @@ Pin Rimefox from your browser’s extensions menu for quick access. To translate
 
 1. Update to the [latest release](https://github.com/Suethekitten/Rimefox/releases) and check that the problem still happens.
 2. If a web page is translated incorrectly or the layout breaks, open **Settings → Advanced → Page diagnostics**, choose the affected page, and click **Run diagnostics**. The diagnostic JSON is copied to your clipboard. No translation requests are sent.
-3. Open a [new issue](https://github.com/Suethekitten/Rimefox/issues/new/choose) and choose the bug report form. The form is in Chinese, but you can answer in English. Include the version, browser, steps to reproduce, and the diagnostics. The diagnostics contain the page address and some page text, so remove anything private first. Never include an API key.
+3. Open a [new issue](https://github.com/Suethekitten/Rimefox/issues/new/choose) and choose the bug report form. The form is in Chinese, but you can answer in English. Include the version, browser, steps to reproduce, and the diagnostics. By default the diagnostics omit the page URL's query string and fragment and any page-text previews, but still include the page path; remove anything private first. Never include an API key.
 
 Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 

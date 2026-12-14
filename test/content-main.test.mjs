@@ -398,6 +398,9 @@ async function rescan(hooks) {
   for (let i = 0; i < 4; i += 1) await flush();
 }
 
+// 扫描用的全文档 MutationObserver 在首次启用时才创建（chromeObserver 在 boot 时先建），取最后创建的那个。
+const scanObserver = (hooks) => hooks.observers[hooks.observers.length - 1];
+
 await t('注入被拒（结构对不上 / 已有译文）：记成已处理，下一轮不再原样送翻', async () => {
   const hooks = { timers: [], listeners: {} };
   const env = await boot({ config: { lazy: true, skipSameLang: false }, hooks });
@@ -808,7 +811,7 @@ await t('在途翻译期间文档标题变化：丢弃旧上下文结果并重�
   await env.message({ type: 'dt:toggle' });
   env.document.title = 'A different oncology paper';
   const title = contextElement('title', env.document.title);
-  hooks.observers[0]([{ type: 'characterData', target: title.childNodes[0] }]);
+  scanObserver(hooks)([{ type: 'characterData', target: title.childNodes[0] }]);
   resolveOld({ ok: true, results: ['旧论文译文。'] });
   await flush();
   assert.deepEqual(injected, ['新论文译文。']);
@@ -1270,9 +1273,9 @@ await t('AI 精翻：只改标题 / 章节不重译已译正文，只标记过�
   allow = false;
   env.document.title = 'Changed context title';
   const title = contextElement('title', env.document.title);
-  hooks.observers[0]([{ type: 'characterData', target: title.childNodes[0] }]);
+  scanObserver(hooks)([{ type: 'characterData', target: title.childNodes[0] }]);
   fixture.h2.childNodes[0].nodeValue = 'Changed section heading';
-  hooks.observers[0]([{ type: 'characterData', target: fixture.h2.childNodes[0] }]);
+  scanObserver(hooks)([{ type: 'characterData', target: fixture.h2.childNodes[0] }]);
   hooks.timers.slice(from).forEach((fn) => fn());
   await flush();
   await flush();

@@ -86,6 +86,42 @@ test('privacy mode does not add an unmasked metadata channel', () => {
   assert.ok(!engine.fingerprint('OS improved').includes('secret'));
 });
 
+test('medical cache identity is a digest: no title / heading / adjacent / abbreviation text in the key', () => {
+  const context = {
+    title: 'Oncology trial',
+    headings: ['Methods'],
+    abbreviations: { PFS: 'progression-free survival' },
+    adjacent: ['The trial enrolled 39 patients.']
+  };
+  const build = doc => createProfessionalEngine({ medicalMode: true }, { target: 'zh-CN', documentContext: doc });
+  const fp = build(context).fingerprint('PFS improved.');
+  for (const raw of ['Oncology trial', 'Methods', 'progression-free survival', 'The trial enrolled 39 patients.']) {
+    assert.equal(fp.includes(raw), false, 'cache identity must not embed context text: ' + raw);
+  }
+  assert.match(fp, /h1:[0-9a-f]{32}/);
+  assert.equal(fp, build(context).fingerprint('PFS improved.'), 'same input gives the same fingerprint');
+  assert.notEqual(fp, build({ title: 'Another paper' }).fingerprint('PFS improved.'));
+  assert.notEqual(fp, build({ ...context, headings: ['Results'] }).fingerprint('PFS improved.'));
+  assert.notEqual(fp, build({ ...context, adjacent: ['Different neighbouring paragraph.'] }).fingerprint('PFS improved.'));
+  // The prompt still carries the bounded context as data.
+  assert.ok(build(context).prompt(['PFS improved.'], []).contextInstructions.includes('Oncology trial'));
+});
+
+test('profile-supplied fingerprint text is hashed before entering the cache key', () => {
+  const leaky = {
+    ...generalProfile, id: 'test-leaky', name: 'Leaky',
+    buildContext: data => data,
+    getFingerprint: context => 'PRIVATE:' + context.context.title
+  };
+  const registry = createProfileRegistry([generalProfile, leaky]);
+  const build = title => createProfessionalEngine({ professionalProfile: leaky.id }, { registry, target: 'zh-CN', documentContext: { title } });
+  const fp = build('Secret paper title').fingerprint('sentence');
+  assert.equal(fp.includes('Secret paper title'), false, 'context text must not leak through a profile fingerprint');
+  assert.equal(fp.includes('PRIVATE:'), false);
+  assert.notEqual(fp, build('Another paper').fingerprint('sentence'));
+  assert.equal(fp, build('Secret paper title').fingerprint('sentence'));
+});
+
 test('a future profession can carry bounded custom context without editing the core schema', () => {
   const legal = {
     ...generalProfile, id: 'test-jurisdiction', name: 'Legal',

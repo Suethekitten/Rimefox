@@ -2455,6 +2455,8 @@
   }
 
   // cite：带文献引用的段落用了哪种落点（exact / sentence / failed-only / dropped；双语的 fallback-dual 仅用于非正文定位，见 injectCited）
+  // 不记录 text 预览（text 参数保留只为调用点不动）：DT.diagnose 默认脱敏，
+  // 页面文字 / 译文不再留在 placements 结构里。
   function record(where, node, sourceEl, text, area, cite) {
     try {
       var entry = {
@@ -2463,8 +2465,7 @@
         where: where,
         area: area || '',
         span: !!node && node.tagName === 'SPAN',
-        mode: DT.state.mode,
-        text: previewText(text)
+        mode: DT.state.mode
       };
       if (cite) entry.cite = cite;
       DT.placements.push(entry);
@@ -4629,7 +4630,25 @@
     return t.length > 80 ? t.slice(0, 80) + '…' : t;
   }
 
-  DT.diagnose = function (limit) {
+  // 诊断默认脱敏：URL 只保留 origin + pathname（去掉 query / hash / 用户名密码）。
+  // 与 lib/diagnostics.js 的 redactUrl 同一判据（test/diagnostics-privacy.test.mjs 有差分测试）。
+  function diagnosticUrl(href) {
+    var raw = String(href == null ? '' : href);
+    try {
+      var u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin + u.pathname;
+      if (u.protocol === 'file:') return 'file://' + u.pathname;
+      if (u.protocol === 'about:') return 'about:' + u.pathname;
+      return u.protocol;
+    } catch (err) {
+      return raw.replace(/[?#][\s\S]*$/, '');
+    }
+  }
+
+  // 默认输出脱敏报告：url 仅 origin+pathname，不含页面文字 / 译文预览（text / directText）。
+  // 本地排查确实需要原文预览时显式传 { raw: true }；设置页复制的诊断永远不会传它。
+  DT.diagnose = function (limit, opts) {
+    var raw = !!(opts && opts.raw === true);
     var max = limit || 120;
     var cfg = DT.state.config || {};
     var cur = cfg.currentProvider || '';
@@ -4638,7 +4657,8 @@
       version: DT.VERSION,
       styleBoundaryAware: DT.styleBoundaryAware || 0,
       styleInspector: typeof DT.inspectTextStyle,
-      url: location.href,
+      redacted: !raw,
+      url: raw ? location.href : diagnosticUrl(location.href),
       target: DT.state.target,
       mode: DT.state.mode,
       // 报 bug 时能直接看出用的哪家、哪个模型、思考模式（不含 Key）
@@ -4652,15 +4672,16 @@
 
     function info(el) {
       var cs = styleOf(el);
-      return {
+      var one = {
         tag: el.tagName,
         cls: shortCls(el.className),
         display: cs ? cs.display : '',
         position: cs ? cs.position : '',
         area: DT.areaOf(el),
-        directText: previewText(directText(el)),
         descend: shouldDescend(el)
       };
+      if (raw) one.directText = previewText(directText(el));
+      return one;
     }
 
     function reason(el) {
@@ -4687,7 +4708,7 @@
         var text = map.text.slice(range.start, range.end);
         if (!text) return;
         var u = info(el);
-        u.text = previewText(text);
+        if (raw) u.text = previewText(text);
         u.length = text.length;
         u.lines = DT.splitLines(text).length;
         u.paragraph = {
@@ -4710,7 +4731,7 @@
       if (why) {
         var bad = info(el);
         bad.reason = why;
-        bad.text = previewText(el.textContent);
+        if (raw) bad.text = previewText(el.textContent);
         report.skipped.push(bad);
         return;
       }
@@ -4756,7 +4777,15 @@
         return u.alreadyTarget;
       }).length
     };
-    report.placements = (DT.placements || []).slice(-80);
+    // placements 平时已不记录 text（见 record）；这里再过滤一次，保证默认输出绝不带预览。
+    report.placements = (DT.placements || []).slice(-80).map(function (entry) {
+      if (raw || !entry || typeof entry !== 'object') return entry;
+      var safe = {};
+      Object.keys(entry).forEach(function (key) {
+        if (key !== 'text' && key !== 'directText') safe[key] = entry[key];
+      });
+      return safe;
+    });
     return report;
   };
 

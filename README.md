@@ -98,7 +98,7 @@
 
 1. 先升级到[最新版本](https://github.com/Suethekitten/Rimefox/releases)，确认问题还在。
 2. 网页翻译出错或错位时，打开「设置 → 高级 → 页面诊断」，选出问题的网页，点「生成诊断」，诊断 JSON 会复制到剪贴板。这一步不发翻译请求。
-3. 到 [Issues](https://github.com/Suethekitten/Rimefox/issues/new/choose) 选「问题反馈」，填写版本、浏览器和复现步骤，并粘贴诊断信息。诊断里有页面地址和部分文字，粘贴前请删去隐私内容。不要贴出 API Key。
+3. 到 [Issues](https://github.com/Suethekitten/Rimefox/issues/new/choose) 选「问题反馈」，填写版本、浏览器和复现步骤，并粘贴诊断信息。诊断默认已去掉页面地址的查询参数与片段以及文字预览，但仍含页面路径，粘贴前请检查并删去隐私内容。不要贴出 API Key。
 
 安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开提交。
 

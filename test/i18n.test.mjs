@@ -231,5 +231,292 @@ t('文档阅读器：动态提示按模式翻译', () => {
   }
 });
 
+// 扫扩展页面源码里的静态中文界面文案：文本节点 + title / aria-label / placeholder 属性。
+// 跳过注释、脚本、样式，以及 data-i18n-skip 子树（示例文章、译文预览、模拟界面等不是界面文案）。
+function scanStaticUiStrings(html) {
+  const source = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+  const decode = (text) =>
+    text
+      .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&mdash;/g, '—')
+      .replace(/&hellip;/g, '…')
+      .replace(/&rarr;/g, '→')
+      .replace(/&larr;/g, '←')
+      .replace(/&middot;/g, '·')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  const CJK = /[\u3400-\u9fff]/;
+  const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  const ATTRS = ['title', 'aria-label', 'placeholder'];
+  const stack = [];
+  let skipDepth = 0;
+  const found = new Set();
+  const token = /<(\/?)([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>|([^<]+)/g;
+  let match;
+  while ((match = token.exec(source))) {
+    if (match[4] !== undefined) {
+      if (!skipDepth) {
+        const text = decode(match[4]).replace(/\s+/g, ' ').trim();
+        if (CJK.test(text)) found.add(text);
+      }
+      continue;
+    }
+    const tag = match[2].toLowerCase();
+    const attrs = match[3] || '';
+    if (match[1] === '/') {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].tag !== tag) continue;
+        for (let j = stack.length - 1; j >= i; j -= 1) if (stack[j].skip) skipDepth -= 1;
+        stack.length = i;
+        break;
+      }
+      continue;
+    }
+    const skip = /(?:^|\s)data-i18n-skip(?:\s|=|$)/.test(attrs);
+    if (!skipDepth && !skip) {
+      for (const name of ATTRS) {
+        const double = new RegExp('(?:^|\\s)' + name + '\\s*=\\s*"([^"]*)"').exec(attrs);
+        const single = double ? null : new RegExp("(?:^|\\s)" + name + "\\s*=\\s*'([^']*)'").exec(attrs);
+        const value = double ? double[1] : single ? single[1] : '';
+        const text = decode(value).replace(/\s+/g, ' ').trim();
+        if (CJK.test(text)) found.add(text);
+      }
+    }
+    if (VOID.has(tag) || /\/\s*$/.test(attrs)) continue;
+    stack.push({ tag, skip });
+    if (skip) skipDepth += 1;
+  }
+  return found;
+}
+
+t('扩展页面（popup / options / welcome）：静态中文界面文案都有英文', () => {
+  // 最少条数只是防空扫；不写死精确数量，页面改版加文案时不用改断言。
+  for (const [file, min] of [['popup/index.html', 20], ['options/index.html', 200], ['welcome/index.html', 60]]) {
+    const html = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    const strings = scanStaticUiStrings(html);
+    assert.ok(strings.size >= min, file + ' 扫到的中文文案太少（' + strings.size + '），扫描器可能失效');
+    const missing = [...strings].filter((key) => translateText(key) === key);
+    assert.deepEqual(missing, [], file + ' 有未翻成英文的静态中文文案：\n      ' + missing.join('\n      '));
+  }
+  // 扫描器确实跳过了 data-i18n-skip 的示例文章 / 译文预览，也没有把界面文案一起跳过
+  const optionsStrings = scanStaticUiStrings(readFileSync(new URL('../options/index.html', import.meta.url), 'utf8'));
+  assert.ok(!optionsStrings.has('北极狐生活在苔原上，皮毛颜色随季节变化。'));
+  assert.ok(!optionsStrings.has('北极的生活'));
+  assert.ok(optionsStrings.has('趣味翻译'));
+  // 界面语言下拉里的「中文」是本语言写法（与欢迎页语言切换按钮一致），标了 data-i18n-skip，不要求翻成英文
+  assert.ok(!optionsStrings.has('中文'));
+  assert.equal(translateText('中文'), '中文');
+  assert.ok(optionsStrings.has('外观'));
+  const popupStrings = scanStaticUiStrings(readFileSync(new URL('../popup/index.html', import.meta.url), 'utf8'));
+  assert.ok(popupStrings.has('优先使用已审核的医学术语；保留剂量、统计结果和临床结论'));
+  // 属性 + 文本节点都收；data-i18n-skip 元素自身及其属性都跳过
+  const synthetic = scanStaticUiStrings(
+    '<button title="属性标题" aria-label="标签文字" placeholder="占位文字">按钮文字</button>' +
+      '<span data-i18n-skip title="跳过属性">跳过正文</span>'
+  );
+  assert.deepEqual([...synthetic].sort(), ['占位文字', '属性标题', '按钮文字', '标签文字'].sort());
+});
+
+t('设置页：模型获取与测试连接状态、趣味翻译标题有英文', () => {
+  assert.equal(translateText('先填好 API 地址和 Key。'), 'Enter the API URL and key first.');
+  assert.equal(translateText('正在获取模型列表…'), 'Loading models…');
+  assert.equal(translateText('测试中…'), 'Testing…');
+  assert.equal(translateText('趣味翻译'), 'Fun translation');
+  assert.equal(
+    translateText('优先使用已审核的医学术语；保留剂量、统计结果和临床结论'),
+    'Prefer reviewed medical terminology; preserve doses, statistics and clinical conclusions'
+  );
+  assert.equal(
+    translateText('获取模型列表失败：Failed to fetch。可以直接手填模型名。'),
+    'Could not fetch models: Failed to fetch. You can type the model name manually.'
+  );
+  assert.equal(
+    translateText('获取模型列表失败：这个接口不提供模型列表，请直接手填模型名。可以直接手填模型名。'),
+    'Could not fetch models: This API does not provide a model list; type the model name manually. You can type the model name manually.'
+  );
+  assert.equal(
+    translateText('这个接口不提供模型列表，请直接手填模型名。'),
+    'This API does not provide a model list; type the model name manually.'
+  );
+});
+
+t('错误详情：固定消息翻译成英文，服务商原文与技术细节保持原样', () => {
+  assert.equal(translateText('API Key 无效或没有权限（invalid x-api-key）'), 'Invalid API key or no permission (invalid x-api-key)');
+  assert.equal(
+    translateText('API Key 无效或没有权限：invalid x-api-key（{"type":"error"}）'),
+    'Invalid API key or no permission: invalid x-api-key ({"type":"error"})'
+  );
+  assert.equal(
+    translateText('触发限流，请降低并发或稍后重试（429 Too Many Requests）'),
+    'Rate limited; lower concurrency or try again later (429 Too Many Requests)'
+  );
+  assert.equal(translateText('服务端错误（upstream 502）'), 'Server error (upstream 502)');
+  assert.equal(translateText('接口返回 500（upstream error）'), 'API returned 500 (upstream error)');
+  assert.equal(translateText('账户余额不足（quota）'), 'Insufficient account balance (quota)');
+  assert.equal(translateText('账户余额不足：insufficient_quota（{"type":"error"}）'), 'Insufficient account balance: insufficient_quota ({"type":"error"})');
+  assert.equal(translateText('请求超时（30s）'), 'Request timed out (30s)');
+  assert.equal(translateText('获取模型列表超时（15s）'), 'Fetching the model list timed out (15s)');
+  assert.equal(translateText('网络请求失败：Failed to fetch'), 'Network request failed: Failed to fetch');
+  assert.equal(
+    translateText('模型没有输出译文（finish_reason=length，content 0 字，思考内容 123 字）'),
+    'The model returned no translation (finish_reason=length, 0 characters of content, 123 characters of reasoning)'
+  );
+  assert.equal(
+    translateText('模型没有按 JSON 数组返回（finish_reason=length，content 20 字）'),
+    'The model did not return a JSON array (finish_reason=length, 20 characters of content)'
+  );
+  assert.equal(translateText('内容被 Gemini 的安全策略拦截（SAFETY）'), 'Content blocked by Gemini’s safety policy (SAFETY)');
+  assert.equal(translateText('输出被截断（达到 maxOutputTokens），请调小单批长度'), 'Output was truncated (maxOutputTokens reached); shorten the batch');
+  // 认不出的中文消息（含技术细节）不强行翻，原样返回
+  assert.equal(translateText('未识别的中文技术细节（raw）'), '未识别的中文技术细节（raw）');
+  assert.equal(translateText('Something technical happened'), 'Something technical happened');
+});
+
+t('后台新增：接口限流 / 本页翻译请求上限文案有英文（秒数可变）', () => {
+  assert.equal(
+    translateText('接口限流，已暂停自动重试，请稍后再试（约 45 秒）'),
+    'Rate limited by the API. Automatic retries are paused; try again later (about 45 seconds).'
+  );
+  assert.equal(
+    translateText('接口限流，已暂停自动重试，请稍后再试（约7秒）'),
+    'Rate limited by the API. Automatic retries are paused; try again later (about 7 seconds).'
+  );
+  assert.equal(
+    translateText('接口限流，已暂停自动重试，请稍后再试'),
+    'Rate limited by the API. Automatic retries are paused; try again later.'
+  );
+  assert.equal(
+    translateText('本页翻译请求已达本页上限，已暂停自动翻译'),
+    'This page has reached its translation request limit; automatic translation is paused.'
+  );
+  // describeError() 会在预算错误后附上 detail（page-budget / subtitle-budget / page-budget-unavailable）
+  assert.equal(
+    translateText('本页翻译请求已达本页上限，已暂停自动翻译（page-budget）'),
+    'This page has reached its translation request limit; automatic translation is paused. (page-budget)'
+  );
+  assert.equal(
+    translateText('暂时无法读取本页翻译额度，请稍后重试。（page-budget-unavailable）'),
+    'Could not read this page’s translation budget; try again later. (page-budget-unavailable)'
+  );
+  // 当前后台已经在用的字幕预算文案（措辞不同）与字幕 toast 也要有英文
+  assert.equal(
+    translateText('字幕翻译请求已达本页上限，已暂停自动翻译'),
+    'Subtitle translation requests have reached this page’s limit; automatic translation is paused.'
+  );
+  assert.equal(
+    translateText('字幕翻译请求已达本页上限，已暂停自动翻译（subtitle-budget）'),
+    'Subtitle translation requests have reached this page’s limit; automatic translation is paused. (subtitle-budget)'
+  );
+  assert.equal(
+    translateText('字幕翻译已达本页上限，本页已暂停自动翻译（换视频或刷新后恢复）'),
+    'Subtitle translation has reached this page’s limit; automatic translation is paused for this page (switch videos or reload to resume).'
+  );
+  // 同一批后台改动新增的预算读取失败 / 截止时间错误
+  assert.equal(translateText('暂时无法读取本页翻译额度，请稍后重试。'), 'Could not read this page’s translation budget; try again later.');
+  assert.equal(translateText('暂时无法读取字幕翻译额度，请稍后重试。'), 'Could not read the subtitle translation budget; try again later.');
+  assert.equal(translateText('请求超过截止时间，已停止重试'), 'The request exceeded its deadline; retries stopped');
+});
+
+t('设置页 / 弹窗：其余动态状态文案按模式翻译', () => {
+  assert.equal(translateText('读取失败：后台没有响应'), 'Read failed: No response from the background');
+  assert.equal(translateText('翻译缓存已清空'), 'Translation cache cleared');
+  assert.equal(translateText('悬浮窗位置已恢复默认'), 'Floating window position reset to default');
+  assert.equal(translateText('恢复失败：boom'), 'Restore failed: boom');
+  assert.equal(translateText('导出失败：boom'), 'Export failed: boom');
+  assert.equal(translateText('导入失败：boom'), 'Import failed: boom');
+  assert.equal(translateText('不是合法的 JSON 文件'), 'Not a valid JSON file');
+  assert.equal(translateText('没有匹配的模型'), 'No matching models');
+  assert.equal(translateText('术语表是空的，没有可导出的内容。'), 'The glossary is empty; there is nothing to export.');
+  assert.equal(translateText('按下组合键…'), 'Press a shortcut…');
+  assert.equal(translateText('已取消，快捷键没变。'), 'Cancelled; the shortcut is unchanged.');
+  assert.equal(translateText('现在按下组合键（必须包含 Alt 或 Ctrl，Esc 取消）'), 'Press the shortcut now (must include Alt or Ctrl; Esc to cancel)');
+  assert.equal(translateText('现在按下组合键（必须包含 Option 或 Control，Esc 取消）'), 'Press the shortcut now (must include Option or Control; Esc to cancel)');
+  assert.equal(translateText('必须包含 Alt 或 Ctrl，否则会和页面本身的按键冲突。再试一次。'), 'Include Alt or Ctrl, or it will conflict with the page’s own shortcuts. Try again.');
+  assert.equal(translateText('已录制：Alt + A（别忘了点下面的「保存」）'), 'Recorded: Alt + A (remember to click Save below)');
+  assert.equal(translateText('已切回「通义千问」，模型沿用上次保存的「qwen-max」。'), 'Switched back to “Qwen”; keeping the last saved model “qwen-max”.');
+  assert.equal(translateText('已套用「DeepSeek」的地址，模型请点「获取模型列表」后选一个。'), 'Applied the URL for “DeepSeek”; click Fetch models to choose one.');
+  assert.equal(translateText('协议已切换为「OpenAI 兼容」，地址和模型请确认后保存。'), 'Protocol switched to “OpenAI-compatible”; check the URL and model, then save.');
+  assert.equal(
+    translateText('服务商「deepseek」使用明文 HTTP，API Key 会在网络上明文传输。仍要保存吗？'),
+    'Provider “deepseek” uses plain HTTP; your API key would be sent unencrypted. Save anyway?'
+  );
+  assert.equal(
+    translateText('导入的配置里服务商「deepseek」使用明文 HTTP，API Key 会在网络上明文传输。仍要导入吗？'),
+    'Provider “deepseek” in the imported settings uses plain HTTP; your API key would be sent unencrypted. Import anyway?'
+  );
+  assert.equal(translateText('已导入 12 项设置（文件里没有 API Key，请手动填）'), 'Imported 12 setting(s) (the file has no API key; enter one manually)');
+  assert.equal(translateText('已导入 12 项设置；目标语言不可用，已回到简体中文'), 'Imported 12 setting(s); target language unavailable, reset to Simplified Chinese');
+  assert.equal(
+    translateText('已导入 12 项设置；目标语言不可用，已回到日本語；1 个自定义语言因重名或数量上限未导入；2 项取值不合法已忽略（foo、bar）（文件里没有 API Key，请手动填）；deepseek、custom:1 的接口地址已改变，原 Key 已清除，请重新填写'),
+    'Imported 12 setting(s); target language unavailable, reset to Japanese; 1 custom language(s) not imported because of duplicate names or the limit; 2 invalid value(s) ignored (foo, bar) (the file has no API key; enter one manually); the API URL changed for deepseek, custom:1, so the old key was cleared; enter it again'
+  );
+  // 自定义语言删除：整页与输入框同时回退时两个后缀连在一起
+  assert.equal(
+    translateText('已删除「粤语（香港）」；目标语言已回到简体中文；输入框目标语言已回到跟随页面语言（点「保存」后生效）'),
+    'Deleted “粤语（香港）”; target language reset to Simplified Chinese and input target reset to follow page language (click Save to apply)'
+  );
+  // 配置文件校验错误（经「导入失败：…」详情）与文件访问标签
+  assert.equal(translateText('导入失败：配置文件版本比当前扩展新，请先升级扩展'), 'Import failed: The settings file is newer than this extension; update the extension first');
+  assert.equal(translateText('只认出 2 项配置，可能不是凛狐的配置文件'), 'Only 2 setting(s) were recognized; this may not be a Rimefox settings file');
+  assert.equal(
+    translateText('打开 chrome://extensions → 本扩展的「详细信息」→ 开启「允许访问文件网址」，然后按 F5 刷新这个页面。'),
+    'Open chrome://extensions → this extension’s Details → enable “Allow access to file URLs”, then press F5 to reload this page.'
+  );
+});
+
+t('弹窗：busy 停止文案准确表达「停止并还原原文」；失败原因详情翻译', () => {
+  assert.equal(translateText('翻译中…（点此停止并还原原文）'), 'Translating… (click to stop and restore the original)');
+  assert.equal(
+    translateText('失败原因：') + translateText('接口鉴权失败，翻译已暂停；请在设置中更新密钥或测试连接。'),
+    'Last error: API authentication failed, so translation is paused. Update the key or test the connection in settings.'
+  );
+  assert.equal(
+    translateText('失败原因：') + translateText('触发限流，请降低并发或稍后重试（429）'),
+    'Last error: Rate limited; lower concurrency or try again later (429)'
+  );
+  assert.equal(
+    translateText('翻译失败：') + translateText('接口限流，已暂停自动重试，请稍后再试（约 30 秒）'),
+    'Translation failed: Rate limited by the API. Automatic retries are paused; try again later (about 30 seconds).'
+  );
+  const popup = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
+  assert.ok(popup.includes("t(status.busy ? '翻译中…（点此停止并还原原文）'"));
+  assert.ok(!popup.includes('翻译中…（点此停止）'));
+  assert.ok(popup.includes("detail = t('失败原因：') + t(status.lastError)"));
+  // 停止仍然走原来的 dt:toggle，不改变 toggle / disable 行为
+  assert.ok(popup.includes("sendToTab({ type: 'dt:toggle' })"));
+});
+
+t('取模型列表不再因 authPaused 静默早退；自动与手动入口仍在，发送路径仍受鉴权保护', () => {
+  const options = readFileSync(new URL('../options/options.js', import.meta.url), 'utf8');
+  const start = options.indexOf('async function fetchModels');
+  assert.ok(start >= 0, '找不到 fetchModels');
+  const end = options.indexOf('\n}\n', start);
+  const body = options.slice(start, end);
+  assert.ok(!/authPaused/.test(body), 'fetchModels() 里不应再有 authPaused 静默早退');
+  assert.ok(body.includes('if (!baseUrl || !apiKey)'), '缺少 API 地址 / Key 时的提示应保留');
+  assert.ok(body.includes('listModels('), 'fetchModels() 应照常发出只读 GET 取模型列表');
+  assert.ok(options.includes("$('refreshModels').addEventListener('click', () => fetchModels(true))"), '手动「获取模型列表」按钮应仍可用');
+  assert.ok(/fields\.baseUrl\.addEventListener\('input', scheduleModelFetch\)/.test(options));
+  assert.ok(/fields\.apiKey\.addEventListener\('input', scheduleModelFetch\)/.test(options));
+  assert.ok(/runWhenIdle\(\(\) => fetchModels\(\)\)/.test(options), '打开设置页时应仍会自动获取模型列表');
+  // 真正需要鉴权的发送入口没有因此放开：弹窗随手翻译仍在 authPaused 时提前提示；后台鉴权闸门不在本次改动范围
+  const popup = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
+  const quick = popup.slice(popup.indexOf('async function runQuickTranslate'), popup.indexOf('el.quickGo.addEventListener'));
+  assert.ok(quick.includes('currentCfg.authPaused'), '随手翻译的鉴权暂停提示应保留');
+  // 状态与测试横幅和 options 里其它动态文案一样写中文原文，由 applyI18n 观察器按词典 / 错误模式翻译，
+  // 这样切回中文时 TEXT_ORIG 缓存的是中文原文（若在写入时就 t() 成英文，缓存会把英文当原文）。
+  assert.ok(options.includes("setResult($('testResult'), '测试中…')"));
+  assert.ok(options.includes('body.textContent = detail;'));
+  assert.ok(options.includes("title.textContent = kind === 'bad' ? '连接失败' : kind === 'warn' ? '连接正常，但较慢' : '连接正常'"));
+});
+
 console.log('\n' + pass + ' 通过 / ' + fail + ' 失败');
 if (fail) process.exit(1);

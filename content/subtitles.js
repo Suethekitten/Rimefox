@@ -304,6 +304,7 @@
       track.pending = {};
       track.trans = new Array(track.units.length);
       track.failedAt = [];
+      track.abandoned = {};
       track.warned = false;
       if (next && next.target !== undefined) track.target = next.target;
       if (next && next.targetCode !== undefined) track.targetCode = next.targetCode;
@@ -355,6 +356,7 @@
         intensity: env.intensity ? env.intensity() : 'standard',
         trans: new Array(units.length),
         failedAt: [],
+        abandoned: {}, // 限流 / 预算耗尽的失败句：不再自动重试，换轨道或重新翻译时才清
         pending: {},
         gen: 0,
         inflight: 0,
@@ -389,6 +391,7 @@
         if (u.end < nowMs - LOOK_BEHIND_MS) continue;
         if (u.start > nowMs + LOOK_AHEAD_MS) break;
         if (u.tag || track.trans[i] !== undefined || track.pending[i]) continue;
+        if (track.abandoned && track.abandoned[i]) continue;
         if (track.failedAt[i] && nowValue - track.failedAt[i] < RETRY_MS) continue;
         cands.push({
           i: i,
@@ -450,9 +453,12 @@
               return;
             }
             var results = (res && res.results) || [];
+            // 后台限流 / 预算耗尽是终止性失败：成功句照常显示，失败句封存，不进入 RETRY_MS 自动重试。
+            var terminal = !!(res && (res.rateLimited || res.errorCode === 'rate_limited' || res.errorCode === 'budget_exhausted'));
             batch.forEach(function (i, k) {
               var value = results[k];
               if (typeof value === 'string') mine.trans[i] = value.trim();
+              else if (terminal) mine.abandoned[i] = true;
               else mine.failedAt[i] = now();
             });
             if (res && !res.ok && res.error && !mine.warned) {
@@ -695,6 +701,33 @@
       render({ player: player, orig: unit.text, trans: trans });
     }
 
+    // 200ms tick 只在字幕翻译开启时存活；配置由 main.js 异步 loadConfig 后 emitConfig，
+    // 所以不能只看脚本启动那一刻的配置：每次配置变化都重新判断（start 时也判断一次）。
+    var tickTimer = 0;
+
+    function stopTicker() {
+      if (!tickTimer) return;
+      clearInterval(tickTimer);
+      tickTimer = 0;
+    }
+
+    function syncTicker() {
+      var on = !!(env.enabled && env.enabled());
+      if (on) {
+        if (!tickTimer) tickTimer = setInterval(tick, 200);
+      } else if (tickTimer) {
+        stopTicker();
+        // 关闭时执行一次 tick 的关闭分支：撤去叠层 / 高亮并交还原生字幕。
+        tick();
+      }
+    }
+
+    function stop() {
+      if (!tickTimer) return;
+      stopTicker();
+      tick();
+    }
+
     function start() {
       replayAskedFor = currentVideoKey() || ''; // 启动时已经要过一次，recover() 不再重复要
       try {
@@ -702,12 +735,14 @@
       } catch (err) {
         /* 忽略 */
       }
-      setInterval(tick, 200);
+      syncTicker();
     }
 
     return {
       tick: tick,
       start: start,
+      stop: stop,
+      sync: syncTicker,
       process: process,
       reset: reset,
       pump: pump,
@@ -778,5 +813,12 @@
   });
 
   DT.subtitleRuntime.instance = runtime;
+  // 字幕开关默认关闭：未开启时不创建 200ms interval。配置加载完（或后续打开 / 关闭）时同步启停；
+  // DT.onConfig 会在配置已存在时立即回调，也能覆盖 "loadConfig 先于本脚本完成" 的先后顺序。
+  if (typeof DT.onConfig === 'function') {
+    DT.onConfig(function () {
+      runtime.sync();
+    });
+  }
   runtime.start();
 })();
