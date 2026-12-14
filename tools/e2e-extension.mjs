@@ -1924,6 +1924,74 @@ async function readPopupState(pop) {
   })()`);
 }
 
+async function popupEnglishLayoutChecks() {
+  console.log('\n[弹窗英文布局：长标签不截断]');
+  await patchConfig({ uiLang: 'en', targetLang: 'zh-TW', mode: 'dual', funStyle: 'plain', customLanguages: [], lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: false, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
+  const tab = await openTab(ORIGIN + '/popup-click.html');
+  const popup = await openPopupFor(tab, 'Translate this page', 'Off');
+  try {
+    await until(() => evaluate(popup.pop, "document.getElementById('target').options.length > 2 && document.getElementById('styleSelect').options.length === 3"), 5000);
+    const layout = await evaluate(popup.pop, `(async function () {
+      // 弹窗在后台标签里测布局（让测试页保持 active tab）：后台标签的 rAF 会暂停，必须用 timer。
+      const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
+      const title = document.getElementById('statusTitle');
+      const count = document.getElementById('statusCount');
+      const night = document.getElementById('nightRow');
+      const prevTitle = title.textContent;
+      const prevCount = count.textContent;
+      const prevCountHidden = count.hidden;
+      const prevNightHidden = night.hidden;
+      // 复现普通网页（可夜间）上的布局：夜间磁贴可见，悬停与夜间各占半格。
+      night.hidden = false;
+      // 复现「跳过 + 保留原文」状态下的较长英文标题和计数胶囊。
+      title.textContent = '17 paragraphs translated';
+      count.hidden = false;
+      count.textContent = '12 skipped · 2 kept original';
+      await wait();
+      const clipped = (el) => el.scrollWidth > el.clientWidth + 1;
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      const widthOf = (el, text) => { ctx.font = getComputedStyle(el).font; return ctx.measureText(text).width; };
+      const selectFit = (id) => {
+        const el = document.getElementById(id);
+        const cs = getComputedStyle(el);
+        const available = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+        const all = Array.from(el.options).map((o) => ({ text: o.textContent, width: widthOf(el, o.textContent) }));
+        const worst = all.sort((a, b) => b.width - a.width)[0];
+        return { id, available: Math.round(available * 10) / 10, worstText: worst.text, worstWidth: Math.round(worst.width * 10) / 10, fits: worst.width <= available + 0.5 };
+      };
+      const quick = document.getElementById('quickInput');
+      const qcs = getComputedStyle(quick);
+      const quickPlaceholderFits = widthOf(quick, quick.placeholder) <= quick.clientWidth - parseFloat(qcs.paddingLeft) - parseFloat(qcs.paddingRight) + 0.5;
+      const tiles = Array.from(document.querySelectorAll('.tile:not([hidden]) .tile-label')).map((el) => ({ text: el.textContent, clipped: clipped(el), width: el.clientWidth, scroll: el.scrollWidth }));
+      const tagline = document.querySelector('.tagline');
+      const out = {
+        lang: document.documentElement.lang,
+        tagline: { text: tagline.textContent, clipped: clipped(tagline), width: tagline.clientWidth, scroll: tagline.scrollWidth },
+        heroTitle: { text: title.textContent, clipped: clipped(title), width: title.clientWidth, scroll: title.scrollWidth },
+        heroCount: { text: count.textContent, clipped: clipped(count), width: count.clientWidth, scroll: count.scrollWidth },
+        tiles,
+        target: selectFit('target'),
+        style: selectFit('styleSelect'),
+        quickPlaceholderFits
+      };
+      title.textContent = prevTitle;
+      count.textContent = prevCount;
+      count.hidden = prevCountHidden;
+      night.hidden = prevNightHidden;
+      return out;
+    })()`);
+    check('弹窗英文：顶栏副标题完整不截断', !!layout && layout.lang === 'en' && layout.tagline.text === 'Bilingual translator' && layout.tagline.clipped === false, JSON.stringify(layout && layout.tagline));
+    check('弹窗英文：长状态标题与计数胶囊自动换行，不互相挤成省略号', !!layout && layout.heroTitle.text === '17 paragraphs translated' && layout.heroTitle.clipped === false && layout.heroCount.clipped === false, JSON.stringify({ title: layout && layout.heroTitle, count: layout && layout.heroCount }));
+    check('弹窗英文：悬停 / 夜间 / 医学磁贴文字都不被截断', !!layout && layout.tiles.length >= 3 && layout.tiles.every((t) => t.clipped === false) && layout.tiles.some((t) => t.text === 'Hover'), JSON.stringify(layout && layout.tiles));
+    check('弹窗英文：目标语言 / 趣味风格的所有选项与随手翻译占位都放得下', !!layout && layout.target.fits && layout.style.fits && layout.quickPlaceholderFits === true, JSON.stringify({ target: layout && layout.target, style: layout && layout.style, quick: layout && layout.quickPlaceholderFits }));
+  } finally {
+    await send('Target.closeTarget', { targetId: popup.targetId }).catch(() => {});
+    await send('Target.closeTarget', { targetId: tab.targetId }).catch(() => {});
+    await patchConfig({ uiLang: 'zh', targetLang: 'zh-CN', funStyle: 'plain' });
+  }
+}
+
 async function popupActionChecks() {
   console.log('\n[弹窗主按钮真实点击：忙碌态停止并还原]');
   await patchConfig({ uiLang: 'zh', targetLang: 'zh-CN', mode: 'dual', lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: false, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
@@ -4154,6 +4222,7 @@ try {
     await inputChecks();
     await popupChecks();
     await popupLocaleChecks();
+    await popupEnglishLayoutChecks();
     await popupActionChecks();
     await popupFailureChecks();
     await privacyNoDiskChecks();
