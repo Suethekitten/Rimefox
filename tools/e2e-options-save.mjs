@@ -210,6 +210,7 @@ try {
     const elapsed = Date.now() - page.started;
     check('第一次 config:trustedGet 一直不回：限时后重试，设置页仍初始化完成', !!ok && st.gets >= 2, JSON.stringify({ ...st, elapsed }));
     check('初始化后表单是真实配置（不是 HTML 默认值）', (await fieldValue(page.session, 'baseUrl')) === ORIGIN + '/v1' && (await fieldValue(page.session, 'model')) === 'fake');
+    check('打开设置页后自动获取已保存接口的模型列表', !!await until(() => evaluate(page.session, 'return document.getElementById("modelHint").classList.contains("ok")'), 5000));
     check('丢包重试过程中没有未捕获异常', pageErrors.get(page.session).length === 0, pageErrors.get(page.session).join(' | '));
     await closeTarget(page);
   }

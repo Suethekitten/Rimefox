@@ -522,7 +522,6 @@ t('取模型列表不再因 authPaused 静默早退；自动与手动入口仍�
   const inputStart = options.indexOf('function onCredentialInput');
   const inputBody = options.slice(inputStart, options.indexOf('\n}\n', inputStart));
   assert.ok(!/fetchModels|listModels/.test(inputBody), '输入地址或 Key 时只清旧列表，不发校验请求');
-  assert.ok(/runWhenIdle\(\(\) => fetchModels\(\)\)/.test(options), '打开设置页时应仍会自动获取模型列表');
   // 真正需要鉴权的发送入口没有因此放开：弹窗随手翻译仍在 authPaused 时提前提示；后台鉴权闸门不在本次改动范围
   const popup = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
   const quick = popup.slice(popup.indexOf('async function runQuickTranslate'), popup.indexOf('el.quickGo.addEventListener'));

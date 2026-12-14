@@ -1190,7 +1190,11 @@ async function init() {
   // OCR permission/readiness is visible feedback; keep its asynchronous check
   // independent of idle callbacks, which background tabs may defer indefinitely.
   if (ocrSettings.enabled) ocrSettings.refresh(false);
-  runWhenIdle(() => fetchModels()); // 已经保存过地址和 Key 时，打开设置页就把列表准备好
+  // 输入地址、修改 Key 或手动刷新后，旧的空闲任务不能再读取新输入或覆盖提示。
+  const initialModelSeq = modelSeq;
+  runWhenIdle(() => {
+    if (modelSeq === initialModelSeq) fetchModels();
+  });
   watchConfig(onConfigElsewhere);
   initStage('ready');
 }
