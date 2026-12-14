@@ -88,7 +88,7 @@ export function createModelPicker(opts) {
   function updateHint() {
     const current = input.value.trim();
     if (!items.length) {
-      setResult(hint, '填好 API 地址和 Key 后会自动获取可用模型；也可以直接手填模型名。');
+      setResult(hint, '填好 API 地址和 Key 后，点「获取模型列表」获取可用模型；也可以直接手填模型名。');
       return;
     }
     if (current && items.indexOf(current) < 0) {

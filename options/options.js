@@ -789,17 +789,17 @@ const picker = createModelPicker({
 });
 
 let modelSeq = 0;
-let modelTimer = 0;
 
-function scheduleModelFetch() {
-  clearTimeout(modelTimer);
+// 改地址或 Key 只作废旧请求、清掉旧模型列表和校验错误，不发请求；
+// 校验/获取模型只在用户点「获取模型列表」或「测试连接」时显式发生。
+function onCredentialInput() {
   modelSeq += 1;
-  modelTimer = setTimeout(fetchModels, 800);
+  picker.setItems([]);
 }
 
 async function fetchModels(manual) {
-  // 取模型列表是只读 GET，不需要鉴权暂停兜底：更新 Key 或手动点「获取模型列表」时都要照常请求，
-  // 成功就显示列表，失败就把错误显示出来。真正发翻译请求的路径仍由后台鉴权闸门拦截。
+  // 取模型列表是只读 GET，不需要鉴权暂停兜底。只有手动点击时才显示失败原因；
+  // 页面加载 / 切换服务商时的自动获取只静默填充列表，避免输入到一半的 Key 提前报错。
   const baseUrl = fields.baseUrl.value.trim();
   const apiKey = fields.apiKey.value.trim();
   if (!baseUrl || !apiKey) {
@@ -809,7 +809,9 @@ async function fetchModels(manual) {
   if (!canFetchModels(savedCfg?.providerConfig?.[currentProvider], { baseUrl, apiKey })) {
     modelSeq += 1;
     picker.setItems([]);
-    setResult(modelHint, '接口地址已更改。请确认并保存新地址，或填写对应的 Key 后再获取模型列表。', 'bad');
+    if (manual === true) {
+      setResult(modelHint, '接口地址已更改。请确认并保存新地址，或填写对应的 Key 后再获取模型列表。', 'bad');
+    }
     return;
   }
   const seq = ++modelSeq;
@@ -821,6 +823,8 @@ async function fetchModels(manual) {
   } catch (err) {
     if (seq !== modelSeq) return;
     picker.setItems([]);
+    // 自动获取失败不当作“测试结果”：恢复成普通提示，等用户明确点按钮再看错误。
+    if (manual !== true) return;
     // "接口不提供模型列表"本身已经说了要手填，别再重复一遍
     const text = /手填/.test(err.message)
       ? err.message + '。'
@@ -966,8 +970,8 @@ fields.engine.addEventListener('change', () => {
 });
 
 fields.thinkingMode.addEventListener('change', updateThinkingUI);
-fields.baseUrl.addEventListener('input', scheduleModelFetch);
-fields.apiKey.addEventListener('input', scheduleModelFetch);
+fields.baseUrl.addEventListener('input', onCredentialInput);
+fields.apiKey.addEventListener('input', onCredentialInput);
 $('refreshModels').addEventListener('click', () => fetchModels(true));
 
 // ---------------- 未保存的更改（底部保存栏） ----------------
