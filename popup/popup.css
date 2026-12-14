@@ -246,8 +246,10 @@ kbd {
 
 .hero-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  row-gap: 4px;
   min-height: 20px;
 }
 
@@ -288,7 +290,8 @@ kbd {
 }
 
 .hero-title {
-  flex: 1;
+  /* 不要用 flex-basis:0 把长英文标题先压成省略号：和右侧计数胶囊放不下时换行 */
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--text-1);
@@ -301,8 +304,9 @@ kbd {
 }
 
 .hero-count {
-  flex: none;
-  max-width: 55%;
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin-left: auto;
   overflow: hidden;
   padding: 1px 8px;
   border-radius: var(--r-pill);
@@ -600,6 +604,12 @@ kbd {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
+}
+
+/* 英文的 "To / Fun" 前缀加上语言名、风格名，在 340px 弹窗里一行两格会截断。
+   只把英文的两个选择框排成单列，保留左侧动作标签；中文及其他界面仍并排紧凑。 */
+:root[lang="en"] .controls .pair:not(.tiles) {
+  grid-template-columns: 1fr;
 }
 
 /* 下拉框：左侧内嵌弱文字前缀，右侧是值 */
