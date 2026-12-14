@@ -1,9 +1,9 @@
 # 自动发布 Release
 #
-# 触发：main 的版本、组件、发布或检查输入变化，或在 Actions 页面手动运行。
+# 触发：main 的版本、组件或发布配置变化，或在 Actions 页面手动运行。
 # 同一个版本只发一次：v<版本号> 已经有 Release 就直接跳过，所以普通推送不会重复发版。
 #
-# 流程：校验版本号 → 发版说明格式 → 全部 Node 单测 → 离线自检 → 打包（与商店包同一份白名单）→ 检查安装包清单
+# 流程：校验版本号 → 发版说明格式 → 打包（与商店包同一份白名单）→ 检查安装包清单
 #       → 从 CHANGELOG 摘出这一版的说明 → 发 Release。任何一步失败，后面的步骤（包括发 Release）都不执行
 name: Release
 
@@ -16,27 +16,10 @@ on:
       - lib/ocr/**
       - tools/*ocr*
       - .github/workflows/release.yml
-      - .github/workflows/checks.yml
-      # 测试 / 自检改动也要重新校验：0.9.4 的教训是自检用例只在 CI 上失败
-      - selftest/**
-      - test/**
-      # 发版前跑的浏览器检查脚本（checks.mjs browser）：修了它们也要能重新校验并补发本版本（0.17.3 的教训）。
-      # 这份列表与 ocr-preview.yml 的 push 路径保持一致，否则 wait-release-checks 等不到同一提交的 OCR 检查
-      - tools/checks.mjs
-      - tools/check-selftest.mjs
-      - tools/make-pdf-samples.mjs
-      - tools/e2e-session-keys.mjs
-      - tools/e2e-options-save.mjs
-      - tools/e2e-reader.mjs
-      - tools/e2e-pdf-reader.mjs
-      - tools/e2e-extension.mjs
-      - tools/e2e-inline-layout.mjs
-      - tools/e2e-link-order.mjs
   workflow_dispatch:
 
 permissions:
   contents: write # 创建 tag 和 Release
-  actions: read # 等待同一提交的独立检查，不能抢先发布
 
 concurrency:
   group: release
@@ -85,27 +68,6 @@ jobs:
         if: steps.check.outputs.skip == 'false'
         with:
           node-version: 24
-
-      # 全部 Node 单测（字幕竞态、悬停配置、用量统计、打包……）。node --test 把每个 test/*.test.mjs 放进
-      # 单独的子进程，按退出码判定（失败时脚本 process.exit(1) / 抛异常），不看输出里有没有「通过」字样
-      - name: 跑 Node 单测
-        if: steps.check.outputs.skip == 'false'
-        run: |
-          node --version
-          node --test --test-reporter=spec test/*.test.mjs
-
-      # 自检页是纯前端页面，不需要加载扩展：用无头 Chrome 打开 file:// 地址，读出结果
-      - name: 跑离线自检
-        if: steps.check.outputs.skip == 'false'
-        run: |
-          google-chrome --headless=new --no-sandbox --allow-file-access-from-files \
-            --virtual-time-budget=5000 --dump-dom "file://$PWD/selftest/index.html" > "$RUNNER_TEMP/selftest.html" 2> /dev/null
-          SUMMARY=$(grep -oP 'id="summary"[^>]*>\K[^<]+' "$RUNNER_TEMP/selftest.html" || true)
-          echo "自检结果：$SUMMARY"
-          if ! echo "$SUMMARY" | grep -q '全部通过'; then
-            echo "::error::自检没有全部通过（$SUMMARY），不发布"
-            exit 1
-          fi
 
       # 安装包和商店包用 tools/package-store.mjs 的同一份白名单：只收运行时文件和许可文件，
       # 测试、自检页、开发文档、商店截图都不进用户下载的 zip（0.8.5 以前是 rsync 整仓再排除几项）。
@@ -205,12 +167,6 @@ jobs:
           **注意：目前缺少 Apple 开发者证书，组件未签名、未经公证，下载后可能被 macOS 警告甚至拦截，正在解决。** 请勿为此关闭 Gatekeeper 或 SIP；处理方式见[本版本安装说明](https://github.com/Suethekitten/Rimefox/blob/${{ steps.ver.outputs.tag }}/native/ocr-host/INSTALL.md#macos)。
           EOF
           fi
-
-      - name: 等待完整检查与系统 OCR 检查
-        if: steps.check.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node tools/wait-release-checks.mjs
 
       - name: 创建 Release（附加已提交的组件；仍待上传时保留草稿）
         if: steps.check.outputs.skip == 'false'

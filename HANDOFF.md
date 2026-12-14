@@ -822,15 +822,13 @@ copy(JSON.stringify(__DT.inspectTextStyle('异常中文', 20), null, 2))
    取号规则见 [AGENTS.md](AGENTS.md)「版本号规则」（唯一主人，本文不复述）
 3. 扩展管理页 → 点重新加载 → 刷新页面（`F5` / Mac `⌘R`）
 4. 跑自检页：全部通过（条数以页面输出的 `通过 / 总数` 为准）
-4b. 跑 Node 单测：`node --test test/*.test.mjs`（按退出码判定，应全部通过；CI 发版前跑同一条命令）
+4b. 跑 Node 单测：`node --test test/*.test.mjs`（按退出码判定，手动运行）
 5. 手动过一遍三个站点：普通文章页、纯俄语页、SPA 帖子流
 6. 更新 `CHANGELOG.md`（标题、条数、写法规则见 [AGENTS.md](AGENTS.md)「发版说明」——唯一主人，本文不复述）。
    发版前跑 `python3 tools/check-release-notes.py <版本号>`，CI 也会跑，不合规就不发布
 6b. 实现细节、取舍、内部重构、测试变化写进本文件末尾的「本版技术记录」（整节替换成这一版），以及 commit message
-7. 推送到 `main`：`.github/workflows/release.yml` 依次校验三处版本号、发版说明格式、跑全部 Node 单测（`node --test`）和离线自检，
-   再用 `node tools/package-store.mjs --release` 打 `Rimefox-v<版本号>.zip`（与商店包同一份白名单）、检查安装包清单，全部通过才创建 `v<版本号>` 的 Release。
-   同一版本只发一次；没改版本号的推送不会发版。也可以在 GitHub 的 Actions 页面手动运行
-   发版会等同一提交由推送触发的 Checks 与 System OCR preview checks 都通过（`tools/wait-release-checks.mjs`），手动运行等不到这两项。检查失败、Release 被拒时，修好 `test/`、`selftest/` 或 `checks.mjs browser` 跑的浏览器检查脚本再推，即可为同一版本重新校验并补发；这些脚本列在 `release.yml` 与 `ocr-preview.yml` 两边的 push 路径里，两边须保持一致
+7. 推送到 `main` 并命中 `.github/workflows/release.yml` 的路径时，Release 校验三处版本号和更新说明，打包并核对扩展包、商店包清单及随包 OCR 组件的完整性。已有同版本 Release 时跳过。也可以从 Actions 手动补发。
+   功能测试由维护者在 Actions 手动运行。选择 Checks 运行三平台单测和浏览器检查，选择 System OCR preview checks 验证系统 OCR 组件。发布流程不等待这两项。
 
 ---
 
@@ -900,7 +898,7 @@ copy(JSON.stringify(__DT.inspectTextStyle('异常中文', 20), null, 2))
 - 隐私还原只接受本段占位符。其他段落的占位符或缺少应有占位符的空回复均按失败处理，保护同批其他段落。
 - 脱敏按文本特征跳过无关识别器，行内原文自检复用解析结果，AI 上下文摘要按批计算。缓存读取统一校验规范换行后的译文。
 - 管线测试直接等待缓存写入，浏览器测试验证自动落盘。链接语序的直接渲染检查由自检页统一执行。英文设置测试通过表单选择语言，重启后核对语言是否保留。
-- 开发分支推送仅运行 Linux 检查，PR、主分支、标签与手动检查保留三平台矩阵。
+- 常规检查与系统 OCR 专项检查均改为手动触发，保留完整测试矩阵。自动发布的校验范围见 §11。
 
 ## 15. 专业翻译引擎
 

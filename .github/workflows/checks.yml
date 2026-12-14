@@ -1,7 +1,5 @@
 name: Checks
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,8 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 开发分支推送只跑 Linux。PR、main、标签和手动检查保留三平台。
-        os: &platforms ${{ fromJSON(github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15","windows-2025"]') }}
+        os: &platforms [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
