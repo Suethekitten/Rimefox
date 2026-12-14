@@ -1911,6 +1911,8 @@ async function readPopupState(pop) {
     const rect = stat ? stat.getBoundingClientRect() : null;
     return {
       label: label ? label.textContent : '',
+      // 主按钮标签是否被挤成省略号（本次修复的回归点：文案必须真的放得下）
+      labelClipped: !!label && label.scrollWidth > label.clientWidth + 1,
       title: document.getElementById('statusTitle').textContent,
       count: document.getElementById('statusCount').textContent,
       stat: stat ? stat.textContent : '',
@@ -1937,10 +1939,10 @@ async function popupActionChecks() {
     const held = await until(() => !!popupReply, 10000);
     const busy = await until(async () => {
       const st = await readPopupState(pop);
-      return st.label.indexOf('停止并还原原文') >= 0 && st.state === 'busy' ? st : null;
+      return st.label === '停止并还原原文' && st.state === 'busy' ? st : null;
     }, 5000);
-    check('弹窗真实点击：翻译中主按钮文案是「翻译中…（点此停止并还原原文）」且忙碌态可见',
-      !!held && !!busy && busy.label === '翻译中…（点此停止并还原原文）' && busy.title === '翻译中…' && busy.disabled === false && busy.clicks.length === 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
+    check('弹窗真实点击：忙碌主按钮显示「停止并还原原文」、不截断且忙碌态可见',
+      !!held && !!busy && busy.label === '停止并还原原文' && busy.labelClipped === false && busy.title === '翻译中…' && busy.disabled === false && busy.clicks.length === 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
       JSON.stringify({ held: !!held, ...busy }));
     check('弹窗真实点击：首击是 CDP 真实鼠标事件（isTrusted=true），不是脚本 .click()', !!busy && busy.clicks.length === 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle', JSON.stringify(busy && busy.clicks));
 
@@ -1997,10 +1999,10 @@ async function popupFailureChecks() {
     await realClick(popup.pop, '#toggle');
     const busy = await until(async () => {
       const st = await readPopupState(popup.pop);
-      return st.label === 'Translating… (click to stop and restore the original)' ? st : null;
+      return st.label === 'Stop & restore original' ? st : null;
     }, 5000);
-    check('弹窗英文界面：真实点击后忙碌文案为 Translating… (click to stop and restore the original)',
-      !!busy && busy.clicks.length >= 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
+    check('弹窗英文界面：真实点击后忙碌按钮显示 Stop & restore original，不截断',
+      !!busy && busy.labelClipped === false && busy.clicks.length >= 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
       JSON.stringify(busy && { label: busy.label, clicks: busy.clicks }));
     const st = await until(async () => { const one = await tabMsg(tab.tabId, { type: 'dt:status' }); return one && !one.busy && one.failed > 0 ? one : null; }, 20000);
     const hitsAtSettle = fault.rateLimitHits - hitsBefore;

@@ -176,8 +176,9 @@ function render() {
 
   el.toggle.disabled = false;
   el.toggle.classList.toggle('on', !!status.enabled);
-  // busy 时点这个按钮实际会停止翻译并整页还原原文（dt:toggle），文案要说清结果
-  setToggle(t(status.busy ? '翻译中…（点此停止并还原原文）' : status.enabled ? '还原原文' : '翻译此页'));
+  // 忙碌状态已经由上方标题和进度条说明；按钮只写动作“停止并还原原文”，
+  // 避免长前缀和右侧快捷键徽章一起把主按钮文字挤成省略号。
+  setToggle(t(status.busy ? '停止并还原原文' : status.enabled ? '还原原文' : '翻译此页'));
 
   el.modeSeg.querySelectorAll('button').forEach((btn) => {
     btn.disabled = false;

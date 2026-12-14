@@ -473,7 +473,7 @@ t('设置页 / 弹窗：其余动态状态文案按模式翻译', () => {
 });
 
 t('弹窗：busy 停止文案准确表达「停止并还原原文」；失败原因详情翻译', () => {
-  assert.equal(translateText('翻译中…（点此停止并还原原文）'), 'Translating… (click to stop and restore the original)');
+  assert.equal(translateText('停止并还原原文'), 'Stop & restore original');
   assert.equal(
     translateText('失败原因：') + translateText('接口鉴权失败，翻译已暂停；请在设置中更新密钥或测试连接。'),
     'Last error: API authentication failed, so translation is paused. Update the key or test the connection in settings.'
@@ -487,8 +487,8 @@ t('弹窗：busy 停止文案准确表达「停止并还原原文」；失败原
     'Translation failed: Rate limited by the API. Automatic retries are paused; try again later (about 30 seconds).'
   );
   const popup = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
-  assert.ok(popup.includes("t(status.busy ? '翻译中…（点此停止并还原原文）'"));
-  assert.ok(!popup.includes('翻译中…（点此停止）'));
+  assert.ok(popup.includes("t(status.busy ? '停止并还原原文'"));
+  assert.ok(!popup.includes('翻译中…（点此停止'));
   assert.ok(popup.includes("detail = t('失败原因：') + t(status.lastError)"));
   // 停止仍然走原来的 dt:toggle，不改变 toggle / disable 行为
   assert.ok(popup.includes("sendToTab({ type: 'dt:toggle' })"));
