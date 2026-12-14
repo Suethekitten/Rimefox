@@ -1,6 +1,6 @@
 # 隐私说明
 
-最后更新：2026-11-05。
+最后更新：2026-12-15。
 
 > **English summary**: Rimefox has no author-operated server or telemetry. See the [full English privacy policy](docs/privacy.en.md). Page text you choose to translate is sent only to the API endpoint **you** configure (DeepSeek, OpenAI-compatible, Anthropic, Gemini…), under that provider's privacy policy. An optional, off-by-default local masking feature replaces reliably detectable sensitive values with placeholders before sending and restores them locally; the mapping never leaves the request. Your API key, settings and translation cache are stored locally; the key is also sent to your configured provider for authentication. No analytics, no telemetry, no third-party SDKs.
 
@@ -58,7 +58,7 @@ YouTube 与哔哩哔哩页面脚本会在本地观察播放器加载的字幕元
 - 只覆盖有固定格式的数据；中文地址、公司名、密码、助记词、私钥等**不在**脱敏范围内；
 - 中文姓名只识别「姓名：」「联系人：」「我叫」等明确上下文里的写法，默认关闭，仍可能漏识别或误识别；
 - 号码类识别做了校验位 / 长度约束（如身份证校验位、银行卡 Luhn），但不保证 100%；
-- 翻译缓存仍按原有规则工作：短文本（原文 + 译文 ≤ 160 字符）可能写入本机磁盘缓存，这与是否开启隐私保护无关；映射本身不会进入缓存。
+- 开启隐私保护时，译文只进入内存 / 会话缓存，不写入本机磁盘缓存；关闭隐私保护后，短文本（原文 + 译文 ≤ 160 字符）仍按原规则可能写入磁盘缓存。映射本身不会进入任何缓存。
 - 开启隐私保护时，AI 精翻的整段上下文（标题、章节、缩写、相邻正文）都不会发送给接口，因为无法保证这些内容也完成同样的脱敏；扩展会在本次翻译中降级为普通上下文并记录该状态。
 
 ## 有限使用声明
@@ -76,7 +76,7 @@ YouTube 与哔哩哔哩页面脚本会在本地观察播放器加载的字幕元
 | API Key | 默认 `chrome.storage.session`；选择「在此设备上记住密钥」后为扩展源的 IndexedDB 凭据库 | 默认在关闭浏览器或重载扩展后失效；设备凭据不再写入 `chrome.storage.local`，网页内容脚本不能访问扩展源的数据库。旧用户首次升级时，原有 local / 配置中的 Key 经可恢复日志迁入凭据库并清理旧副本；迁移执行之前仍适用旧版本的访问边界，不能撤回此前已泄露的副本，也不承诺擦除存储引擎的磁盘残留。会话区仍限制为可信扩展页面和后台可读；内容脚本只知道 hasKey 与暂停状态 |
 | 鉴权暂停与凭据修订号 | 暂停在 `chrome.storage.session`，随机修订号随对应 Key 保存 | 后台回收后仍保留；配置广播不包含 Key 或 Key 的散列 |
 | 翻译缓存（会话） | `chrome.storage.session` | 翻过的原文和译文，关闭浏览器即清空；视频字幕译文哔哩哔哩按字幕内容隔离、YouTube 按视频与轨道隔离，仍仅在会话内、不落盘 |
-| 翻译缓存（磁盘） | `chrome.storage.local` | 只存短文本（原文 + 译文 ≤ 160 字符），上限 512 KB；按网站域名和模型分开存；不存视频字幕，也不含视频标识 |
+| 翻译缓存（磁盘） | `chrome.storage.local` | 只存短文本（原文 + 译文 ≤ 160 字符），上限 512 KB；按网站域名和模型分开存；不存视频字幕，也不含视频标识；隐私保护开启时的译文不写入这一层 |
 | EPUB / PDF / TXT / Markdown / LOG 原文件、封面、进度、OCR 识别结果和译文 | 扩展页 IndexedDB (`rimefox-reader`) | 只在本机；容量与用户控制见 [阅读器存储约定](docs/READER-ARCHITECTURE.md#6-indexeddb-schema)；删除文档一并删除，清除译文保留 OCR 结果；不进入全局翻译缓存 |
 | 用户上传的阅读字体 | 扩展页 IndexedDB (`rimefox-reader` 的 `fonts`) | 只在本机，不上传；可在阅读设置里移除，移除即删除 Blob |
 | 标签页「正在翻译」状态 | `chrome.storage.session` | 刷新后自动接着翻用，关闭标签页即删除 |
@@ -105,7 +105,7 @@ YouTube 与哔哩哔哩页面脚本会在本地观察播放器加载的字幕元
 
 ## 你主动导出的内容
 
-- **诊断信息**（弹窗「诊断」）：包含当前页面地址和部分文字片段，只复制到剪贴板，不会自动发送。贴到 Issue 之前请检查并删去隐私内容
+- **诊断信息**（设置页「高级 → 页面诊断」）：默认去掉当前页面地址的查询参数与片段，也不包含页面文字或译文预览，只保留页面 origin + pathname、结构与计数；仍只复制到剪贴板，不会自动发送。贴到 Issue 之前仍请检查路径等隐私内容
 - **配置文件**（设置页「导出」）：勾选「包含 API Key」时 Key 以明文写入文件，迁移完请删除，不要外传
 
 ## 联系

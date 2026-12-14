@@ -67,6 +67,9 @@ edge-bilingual/
 │   ├── engines/           各协议实现（openai / anthropic / gemini）
 │   ├── providers.js       内置提供商模板（地址 + 协议 + 关闭思考的参数）
 │   ├── parse.js           模型返回值解析（JSON 数组容错）+ 换行规范化 + 写入前校验 + 输出长度护栏
+│   ├── retry.js           Retry-After 解析 / 指数退避纯函数与普通页面预算常量
+│   ├── stable-hash.js     同步、确定性的上下文摘要（只把摘要放进缓存键）
+│   ├── diagnostics.js     诊断报告脱敏纯函数（设置页复制前兜底）
 │   ├── inline-protocol.js  classic / ESM 共用的有限格式校验，inline.js 为 ESM 导出入口
 │   ├── prompt.js          翻译提示词（普通 / 趣味风格 / 结构化对齐共用目标语言约束），纯函数
 │   ├── lang-guard.js      目标语言保守校验：拉丁目标回中日韩、CJK 目标回整段英文（缓存定向失效用），纯函数
@@ -162,7 +165,7 @@ texts ──► 缓存查找（原文） ──► privacy.maskTexts()
 
 | type | 入参 | 返回 | 说明 |
 |---|---|---|---|
-| `translate` | `{texts: string[], target: string, style?: string, intensity?: string, noCache?: boolean, pageLang?: string, documentContext?: object}` | `{ok, results: (string\|null)[], alignments, validations, context, failed, cached, error}` | 核心翻译。`results[i]` 为 `null` 表示该段失败。`target: 'auto'` 跟随 `pageLang`；`noCache` 不读写缓存。`style` 是趣味风格，`intensity` 是 light / standard / exaggerated（只对非 plain 生效）。`context` 只回报上下文模式 / 字符数 / 条数，不含正文。可选专业上下文与质量结果见 [专业引擎](docs/PROFESSIONAL-TRANSLATION.md)。|
+| `translate` | `{texts: string[], target: string, style?: string, intensity?: string, noCache?: boolean, pageLang?: string, documentContext?: object}` | `{ok, results: (string\|null)[], alignments, validations, context, failed, cached, error, errorCode?, rateLimited?, retryAfterMs?}` | 核心翻译。`results[i]` 为 `null` 表示该段失败。`target: 'auto'` 跟随 `pageLang`；`noCache` 不读写缓存。`style` 是趣味风格，`intensity` 是 light / standard / exaggerated（只对非 plain 生效）。`context` 只回报上下文模式 / 字符数 / 条数，不含正文。可选专业上下文与质量结果见 [专业引擎](docs/PROFESSIONAL-TRANSLATION.md)。`errorCode` 为 `rate_limited` / `budget_exhausted` 表示限流 / 付费预算耗尽：内容脚本封存失败单元，不再自动按 5/15/45 秒重试；`rateLimited: true` 与 `retryAfterMs`（≤30 秒）提示冷却时长。一条 translate 消息在后台共用 180 秒绝对 deadline；普通页面 / 阅读器按 tab 另有一套与字幕独立的请求 / 字符窗口预算。|
 | `config:get` | — | `{ok, config, fingerprint}` | 公开配置不含 `apiKey`，只带 `hasKey`、鉴权暂停和非敏感修订号。`config.page` 由后台按网址计算；指纹用于跳过重复通知，见 §4.7 |
 | `config:trustedGet` / `config:save` | 保存时 `{patch}` | `{ok, config}` | 仅扩展自己的可信页面可调用，返回合成的设置与凭据；网页内容脚本不能调用，见 §4.7 |
 | `mode:set` | `{mode}` | `{ok}` | 悬浮入口切显示方式后记进配置；只接受 `dual` / `translation`，内容脚本改不了别的配置项 |
@@ -289,6 +292,7 @@ lib/
 - **暂停边界**：`auth-state.js` 在每次实际模型 HTTP 发送前检查当前凭据修订号和 session 暂停状态，包含排队、重试、思考回退和严格复核。401，或明确标识无效 Key 的 400 / 403，记录暂停；普通权限 403、限流、断网不按 Key 失效处理。已发出的请求无法撤回，但后续发送会被拦住。
 - **恢复与晚归**：凭据修订号是随机版本加非敏感接口身份，不是 Key 散列。更正 Key / 切换可用接口使旧暂停不再适用；只有可信扩展页可调用测试连接绕过暂停，成功后解除匹配版本的暂停。旧 Key 的晚归失败不能暂停新 Key，网页不能借 `test` 或自报继续标记解除后台暂停。
 - **广播**：`config-broadcast.js` 用公开配置生成 SHA-256 指纹，排除 Key 和写入日志 ID，保留随机凭据版本以识别 hasKey 未变的替换；合并短时存储变化并错开发给标签页，不等待前一标签应答才发送下一条；单条应答超时不阻塞后续广播，按标签跳过已送达指纹。内容脚本保存指纹，重复通知不再拉配置；可信设置页 / 弹窗监听相关存储事件后合并重拉，不把密钥传播到网页。
+- **读取缓存与凭据库只读**：后台 `configStore.get()` 对同一份本地内容探针 + 共享代数命中时跳过 session / 凭据库 / 迁移合并并返回副本；本实例保存、暂停 / 恢复、恢复迁移，以及 `chrome.storage.onChanged` 或 `configStore.invalidate()` 会使其失效。`credentialVault.read()` 在没有待提交候选时只开 readonly 事务，不再写回设备凭据；有 pending 时才进 readwrite 事务原子 promote / 清理，语义与旧实现一致。
 - **验证与现有边界**：生命周期命令见 `node tools/e2e-session-keys.mjs`；完整实施记录见 [0.15 验证归档](docs/archive/2026-11-01-session-keys-0.15.0.md)。隐私保存期与主动导出边界只在 [PRIVACY.md](PRIVACY.md) 维护。
 
 ## 5. ★ 核心算法：切分与注入（最容易改坏的部分）
@@ -670,14 +674,14 @@ PY
 - 新增下拉框、翻译生命周期、请求次数、缓存身份的改动，必须有真实 Chrome E2E 证据；Node 单测和离线自检不能单独证明「切换 0 请求」或「旧译文仍保留」。
 
 ### 7.2 页面诊断
-设置页「高级 → 页面诊断」→ 选一个已打开的网页，生成 JSON 并复制到剪贴板（0.16.5 及以前在弹窗底部）。页面在扩展安装前打开时先经 `ensure` 补注入再试。报告包含：
+设置页「高级 → 页面诊断」→ 选一个已打开的网页，生成 JSON 并复制到剪贴板（0.16.5 及以前在弹窗底部）。页面在扩展安装前打开时先经 `ensure` 补注入再试。**默认输出已脱敏**（`redacted: true`）：`url` 只留 origin + pathname（file: 留路径；其它协议只留协议名），`units[]` / `skipped[]` / `placements[]` 去掉文字预览。设置页复制前还会再用 `lib/diagnostics.js` 的 `redactDiagnostic()` 强制过滤旧版内容脚本可能返回的预览字段。报告包含：
 
 - `units[]`：每个翻译单元（tag / class / display / position / 是否因过短跳过 / 是否被判成已是目标语言）
 - `skipped[]`：被跳过的元素及**原因**（`display:none` / `tag-skip` / `already-translated` / `our-ui` / `our-node`）
 - `placements[]`：每条译文的投放记录（`where: inside|replace`，是不是 span）
 - `summary`：计数
 
-页面控制台也能取：`copy(JSON.stringify(__DT_LAST_DIAG))`
+页面控制台也能取：`copy(JSON.stringify(__DT_LAST_DIAG))`。仅在本地控制台显式调试时可调用 `DT.diagnose(limit, { raw: true })` 取回旧版的完整 URL 与文字预览；该结果不要直接粘贴到公开 Issue。
 
 ### 7.2b 局部文字样式诊断（韩文随机加粗）
 

@@ -2,6 +2,7 @@
 // 原先在弹窗底部，0.16.5 之后只放设置页（弹窗工具坞不再占位）。报告字段见 HANDOFF §7.2。
 import { KEYS } from '../lib/config.js';
 import { t } from '../lib/i18n.js';
+import { redactDiagnostic } from '../lib/diagnostics.js';
 
 const $ = (id) => document.getElementById(id);
 const WEB_RE = /^(https?|file):/i;
@@ -70,7 +71,9 @@ export function createPageDiagnostics() {
       result.textContent = t('诊断失败：') + err.message;
       return;
     }
-    const text = JSON.stringify(report, null, 1);
+    // 默认脱敏：URL 去掉 query / hash，去掉页面文字 / 译文预览字段（旧版内容脚本的完整报告也在这里再过滤一次）。
+    const safe = redactDiagnostic(report);
+    const text = JSON.stringify(safe, null, 1);
     let copied = false;
     try {
       await navigator.clipboard.writeText(text);
@@ -78,7 +81,7 @@ export function createPageDiagnostics() {
     } catch (err) {
       copied = false;
     }
-    const s = report && report.summary ? report.summary : { units: 0, skipped: 0 };
+    const s = safe && safe.summary ? safe.summary : { units: 0, skipped: 0 };
     result.classList.add(copied ? 'ok' : 'bad');
     result.textContent =
       t(copied

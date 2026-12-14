@@ -267,6 +267,16 @@ t('chrome.storage 的 local / session 里没有占位符或映射', () => {
   });
   assert.equal(dump.indexOf('__PII_'), -1);
 });
+t('隐私保护开启时译文只写内存 / session，不写磁盘层（background 传 noDisk）', () => {
+  const dumpArea = (area, tag) => Array.from(area.data.entries())
+    .filter(([key]) => String(key).startsWith('dt.cache.v1.' + tag + '.'))
+    .map(([, value]) => JSON.stringify(value))
+    .join('\n');
+  const localDump = dumpArea(localArea, 'l');
+  const sessionDump = dumpArea(sessionArea, 's');
+  assert.equal(localDump.indexOf('cache@example.com'), -1, '隐私开启时磁盘层不应出现原文 / 译文');
+  assert.ok(sessionDump.indexOf('cache@example.com') >= 0, 'session 层仍应保留缓存以承受 SW 重启');
+});
 
 console.log('\n' + pass + ' 通过 / ' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

@@ -440,6 +440,18 @@ ${LINK_FIXTURE}
 </body></html>`,
   '/frame.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"></head><body>
 <p id="fp">Text inside the embedded frame should stay original after reload.</p></body></html>`,
+  // 弹窗主按钮真实点击：含 POPUP_E2E_DELAY 的批次由假接口扣住，直到测试放行（见 fault.holdPopup）。
+  '/popup-click.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Popup real click</title></head><body>
+<article><p id="pop">POPUP_E2E_DELAY This paragraph is translated only after a real click on the popup primary button.</p></article>
+</body></html>`,
+  // 弹窗 429 回归：所有 chat 请求在 fault.rateLimit429 打开时都回 429 + Retry-After: 1。
+  '/popup-429.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Popup rate limit</title></head><body>
+<article><p id="limited">POPUP_E2E_429 This paragraph should fail visibly when the provider answers with too many requests.</p></article>
+</body></html>`,
+  // 隐私保护 noDisk 回归：含邮箱的短句，假接口回包正常；译文只应进 session 缓存层。
+  '/privacy-disk.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Privacy no-disk cache</title></head><body>
+<article><p id="priv">Email privacy.qa@example.com for the PRIVACY_E2E_NO_DISK private beta invitation today.</p></article>
+</body></html>`,
   '/context.html': `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Context title</title></head><body>
 <article><h1>Context title</h1><h2>Methods and cohort</h2>
 <p id="c1">The first context paragraph describes the study cohort and the treatment schedule.</p>
@@ -501,6 +513,11 @@ function targetCodeOf(system) {
 }
 
 let delayedFrameReply = null;
+// 弹窗真实点击回归用的可控假接口：
+// - holdPopup：含 POPUP_E2E_DELAY 的批次先扣住回包，用来看「翻译中」的忙碌态和停止还原；
+// - rateLimit429：所有 chat 请求都回 429 + Retry-After: 1，用来看失败原因可见、重试有上限。
+const fault = { holdPopup: false, heldReplies: 0, rateLimit429: false, rateLimitHits: 0 };
+let popupReply = null;
 const server = http.createServer((req, res) => {
   const route = req.url.split('?')[0];
   if (req.method === 'GET' && PAGES[route]) {
@@ -514,6 +531,12 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       const body = JSON.parse(raw);
       const headers = { 'content-type': 'application/json' };
+      if (fault.rateLimit429) {
+        fault.rateLimitHits += 1;
+        res.writeHead(429, { ...headers, 'retry-after': '1' });
+        res.end('{"error":{"message":"Rate limit reached for e2e test","type":"rate_limit_error"}}');
+        return;
+      }
       stats.lastSystem = String((body.messages && body.messages[0] && body.messages[0].content) || '');
       stats.systems.push(stats.lastSystem);
       if (body.reasoning_effort !== undefined) {
@@ -636,7 +659,10 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } }));
       };
       if (texts.some((one) => String(one).includes('delayed embedded document'))) delayedFrameReply = answer;
-      else answer();
+      else if (fault.holdPopup && texts.some((one) => String(one).includes('POPUP_E2E_DELAY'))) {
+        fault.heldReplies += 1;
+        popupReply = answer;
+      } else answer();
     });
     return;
   }
@@ -1834,6 +1860,214 @@ async function popupLocaleChecks() {
   await until(async () => (await readConfig()).uiLang === 'zh', 5000);
   await send('Target.closeTarget', { targetId: made.targetId }, made.pop);
   await patchConfig({ uiLang: 'zh', funStyle: 'plain' });
+}
+
+// 真实鼠标点击：CDP Input.dispatchMouseEvent 派发在元素中心，不用 element.click()。
+async function realClick(session, selector) {
+  const point = await evaluate(session, `(function () {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, disabled: !!el.disabled };
+  })()`);
+  if (!point || !point.w || !point.h) throw new Error('realClick: 元素不可点击 ' + selector + ' ' + JSON.stringify(point));
+  const base = { x: point.x, y: point.y, button: 'left', pointerType: 'mouse' };
+  await send('Input.dispatchMouseEvent', { ...base, type: 'mouseMoved', buttons: 0, button: 'none' }, session);
+  await send('Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: 1, clickCount: 1 }, session);
+  await send('Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', buttons: 0, clickCount: 1 }, session);
+  return point;
+}
+
+// 让测试页成为活动标签，再把 popup/index.html 作为后台标签打开：
+// popup 里 chrome.tabs.query({active:true,currentWindow:true}) 拿到的就是被翻译的测试页（与真实工具栏弹窗一致）。
+async function openPopupFor(tab, expectedLabel, expectedTitle) {
+  await send('Target.activateTarget', { targetId: tab.targetId });
+  const { targetId } = await send('Target.createTarget', { url: 'chrome-extension://' + extId + '/popup/index.html', background: true });
+  const pop = await attach(targetId);
+  const ready = await until(() => evaluate(pop, `(function () {
+    const label = document.getElementById('toggleLabel');
+    const title = document.getElementById('statusTitle');
+    return document.readyState === 'complete' && !!label && label.textContent === ${JSON.stringify(expectedLabel)} && !!title && title.textContent === ${JSON.stringify(expectedTitle || '未开启')} && !document.getElementById('toggle').disabled;
+  })()`), 15000);
+  if (!ready) {
+    throw new Error('弹窗没有绑定到测试页：' + JSON.stringify(await evaluate(pop, "({label: document.getElementById('toggleLabel') && document.getElementById('toggleLabel').textContent, title: document.getElementById('statusTitle') && document.getElementById('statusTitle').textContent, disabled: document.getElementById('toggle') && document.getElementById('toggle').disabled, href: location.href})")));
+  }
+  await evaluate(pop, `window.__e2eTrustedClicks = [];
+    document.addEventListener('click', function (event) {
+      const btn = event.target && event.target.closest ? event.target.closest('button') : null;
+      window.__e2eTrustedClicks.push({ trusted: event.isTrusted === true, button: btn ? btn.id : '' });
+    }, true);
+    true`);
+  return { targetId, pop };
+}
+
+async function readPopupState(pop) {
+  return evaluate(pop, `(function () {
+    const label = document.getElementById('toggleLabel');
+    const stat = document.getElementById('stat');
+    const box = document.getElementById('statusBox');
+    const style = stat ? getComputedStyle(stat) : null;
+    const rect = stat ? stat.getBoundingClientRect() : null;
+    return {
+      label: label ? label.textContent : '',
+      title: document.getElementById('statusTitle').textContent,
+      count: document.getElementById('statusCount').textContent,
+      stat: stat ? stat.textContent : '',
+      statVisible: !!stat && !stat.hidden && style.display !== 'none' && style.visibility !== 'hidden' && !!rect && rect.width > 0 && rect.height > 0,
+      state: box ? box.dataset.state : '',
+      disabled: document.getElementById('toggle').disabled,
+      clicks: (window.__e2eTrustedClicks || []).slice()
+    };
+  })()`);
+}
+
+async function popupActionChecks() {
+  console.log('\n[弹窗主按钮真实点击：忙碌态停止并还原]');
+  await patchConfig({ uiLang: 'zh', targetLang: 'zh-CN', mode: 'dual', lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: false, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
+  await clearCache();
+  fault.holdPopup = true;
+  popupReply = null;
+  const tab = await openTab(ORIGIN + '/popup-click.html');
+  const original = await pageEval(tab, "return document.getElementById('pop').textContent;");
+  const popup = await openPopupFor(tab, '翻译此页');
+  const pop = popup.pop;
+  try {
+    await realClick(pop, '#toggle');
+    const held = await until(() => !!popupReply, 10000);
+    const busy = await until(async () => {
+      const st = await readPopupState(pop);
+      return st.label.indexOf('停止并还原原文') >= 0 && st.state === 'busy' ? st : null;
+    }, 5000);
+    check('弹窗真实点击：翻译中主按钮文案是「翻译中…（点此停止并还原原文）」且忙碌态可见',
+      !!held && !!busy && busy.label === '翻译中…（点此停止并还原原文）' && busy.title === '翻译中…' && busy.disabled === false && busy.clicks.length === 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
+      JSON.stringify({ held: !!held, ...busy }));
+    check('弹窗真实点击：首击是 CDP 真实鼠标事件（isTrusted=true），不是脚本 .click()', !!busy && busy.clicks.length === 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle', JSON.stringify(busy && busy.clicks));
+
+    // 忙碌态再点一次：停止翻译并整页还原原文。
+    await realClick(pop, '#toggle');
+    const stopped = await until(async () => { const st = await tabMsg(tab.tabId, { type: 'dt:status' }); return st && !st.busy ? st : null; }, 10000);
+    const restoredMid = await until(() => pageEval(tab, "return !document.querySelector('#pop [data-dt-target]') && !document.querySelector('[data-dt-replaced]') && document.getElementById('pop').textContent === " + JSON.stringify(original) + " ? true : false;"), 8000);
+    const idle = await until(async () => { const st = await readPopupState(pop); return st.label === '翻译此页' && st.title === '未开启' ? st : null; }, 8000);
+    check('弹窗真实点击·忙碌中再点：停止翻译并整页还原原文，弹窗回到未开启',
+      !!stopped && stopped.enabled === false && restoredMid === true && !!idle && idle.state === 'idle' && idle.clicks.length === 2 && idle.clicks.every((c) => c.trusted && c.button === 'toggle'),
+      JSON.stringify({ stopped: stopped && { enabled: stopped.enabled, busy: stopped.busy, translated: stopped.translated }, restoredMid, idle: idle && { label: idle.label, title: idle.title, state: idle.state, clicks: idle.clicks } }));
+
+    // 放行被扣住的回包（后台可能写缓存），关掉延迟；再点一次应正常翻完。
+    const release = popupReply;
+    popupReply = null;
+    fault.holdPopup = false;
+    if (release) release();
+    await sleep(400);
+    await realClick(pop, '#toggle');
+    const shown = await until(() => pageEval(tab, "var el=document.querySelector('#pop [data-dt-target]'); return el && el.textContent.indexOf('译:POPUP_E2E_DELAY') === 0 ? el.textContent : null;"), 15000);
+    await settled(tab);
+    const done = await until(async () => { const st = await readPopupState(pop); return st.label === '还原原文' && st.state === 'on' && /^已译 \d+ 段$/.test(st.title) ? st : null; }, 8000);
+    check('弹窗真实点击：再次点击后页面出现译文，按钮变为还原原文、状态为已译',
+      !!shown && !!done && done.clicks.length === 3 && done.clicks.every((c) => c.trusted && c.button === 'toggle'),
+      JSON.stringify({ shown: String(shown).slice(0, 80), done: done && { label: done.label, title: done.title, count: done.count, state: done.state, clicks: done.clicks } }));
+
+    // 完成后真实点击还原。
+    await realClick(pop, '#toggle');
+    const restored = await until(() => pageEval(tab, "return !document.querySelector('#pop [data-dt-target]') && !document.querySelector('[data-dt-replaced]') && document.getElementById('pop').textContent === " + JSON.stringify(original) + " ? true : false;"), 10000);
+    const off = await until(async () => { const st = await readPopupState(pop); return st.label === '翻译此页' && st.title === '未开启' ? st : null; }, 8000);
+    const settledOff = await settled(tab);
+    check('弹窗真实点击：译文显示后再次点击还原，页面逐字恢复原文、按钮/状态复位',
+      !!restored && !!off && !!settledOff && settledOff.enabled === false && off.clicks.length === 4 && off.clicks.every((c) => c.trusted && c.button === 'toggle'),
+      JSON.stringify({ restored, off: off && { label: off.label, title: off.title, state: off.state, clicks: off.clicks } }));
+  } finally {
+    const release = popupReply;
+    popupReply = null;
+    if (release) { try { release(); } catch (err) { /* 已断开 */ } }
+    fault.holdPopup = false;
+    await send('Target.closeTarget', { targetId: popup.targetId }).catch(() => {});
+    await send('Target.closeTarget', { targetId: tab.targetId }).catch(() => {});
+  }
+}
+
+async function popupFailureChecks() {
+  console.log('\n[弹窗 429：失败原因可见且不无限重试]');
+  await patchConfig({ uiLang: 'en', targetLang: 'zh-CN', mode: 'dual', lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: false, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
+  await clearCache();
+  fault.rateLimit429 = true;
+  const hitsBefore = fault.rateLimitHits;
+  const tab = await openTab(ORIGIN + '/popup-429.html');
+  const popup = await openPopupFor(tab, 'Translate this page', 'Off');
+  try {
+    await realClick(popup.pop, '#toggle');
+    const busy = await until(async () => {
+      const st = await readPopupState(popup.pop);
+      return st.label === 'Translating… (click to stop and restore the original)' ? st : null;
+    }, 5000);
+    check('弹窗英文界面：真实点击后忙碌文案为 Translating… (click to stop and restore the original)',
+      !!busy && busy.clicks.length >= 1 && busy.clicks[0].trusted === true && busy.clicks[0].button === 'toggle',
+      JSON.stringify(busy && { label: busy.label, clicks: busy.clicks }));
+    const st = await until(async () => { const one = await tabMsg(tab.tabId, { type: 'dt:status' }); return one && !one.busy && one.failed > 0 ? one : null; }, 20000);
+    const hitsAtSettle = fault.rateLimitHits - hitsBefore;
+    check('后台 429 + Retry-After：单批重试有上限，内容状态是失败并带限流原因',
+      !!st && st.failed === 1 && st.translated === 0 && /^接口限流，已暂停自动重试，请稍后再试/.test(st.lastError || '') && hitsAtSettle >= 1 && hitsAtSettle <= 3,
+      JSON.stringify({ failed: st && st.failed, translated: st && st.translated, lastError: st && st.lastError, hitsAtSettle }));
+    const shown = await until(async () => {
+      const one = await readPopupState(popup.pop);
+      return one.state === 'error' && /Rate limited by the API/.test(one.stat) ? one : null;
+    }, 8000);
+    check('弹窗英文界面：429 限流失败在状态区可见（#stat 英文限流文案，data-state=error）',
+      !!shown && shown.statVisible === true && /Rate limited by the API\. Automatic retries are paused; try again later \(about \d+ seconds\)\./.test(shown.stat) && /^0 paragraphs translated$/.test(shown.title) && /^1 failed$/.test(shown.count),
+      JSON.stringify(shown && { title: shown.title, count: shown.count, stat: shown.stat, statVisible: shown.statVisible, state: shown.state }));
+    // 超过内容脚本第一档退避（5s）仍未再发请求：终止性限流失败不应自动重试。
+    await sleep(6500);
+    const hitsLater = fault.rateLimitHits - hitsBefore;
+    const after = await tabMsg(tab.tabId, { type: 'dt:status' });
+    const still = await pageEval(tab, "return {targets: document.querySelectorAll('#limited [data-dt-target]').length, text: document.getElementById('limited').textContent};");
+    const shownLater = await readPopupState(popup.pop);
+    check('429 失败后等待 6.5s（超过首档 5s 退避）请求数不变，页面保留原文且失败提示仍在',
+      hitsLater === hitsAtSettle && !!after && !after.busy && after.failed === 1 && after.translated === 0 && still.targets === 0 && /POPUP_E2E_429/.test(still.text) && /Rate limited by the API/.test(shownLater.stat),
+      JSON.stringify({ hitsAtSettle, hitsLater, failed: after && after.failed, targets: still.targets, stat: shownLater.stat }));
+  } finally {
+    fault.rateLimit429 = false;
+    await send('Target.closeTarget', { targetId: popup.targetId }).catch(() => {});
+    await send('Target.closeTarget', { targetId: tab.targetId }).catch(() => {});
+    await patchConfig({ uiLang: 'zh' });
+    await clearCache();
+  }
+}
+
+async function privacyNoDiskChecks() {
+  console.log('\n[隐私保护：真实 Chrome 不落盘译文缓存]');
+  await patchConfig({ uiLang: 'zh', targetLang: 'zh-CN', mode: 'dual', lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: true, privacyMaskEmail: true, privacyMaskPhone: true, privacyMaskIdCard: true, privacyMaskBankCard: true, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
+  await clearCache();
+  const sentBefore = stats.sent.length;
+  const systemsBefore = stats.systems.length;
+  const tab = await openTab(ORIGIN + '/privacy-disk.html');
+  const textState = () => pageEval(tab, "var el=document.querySelector('#priv [data-dt-target]'); return {target: el ? el.textContent : '', source: document.getElementById('priv').textContent};");
+  try {
+    await tabMsg(tab.tabId, { type: 'dt:toggle' });
+    const translated = await until(async () => { const one = await textState(); return one.target ? one.target : null; }, 20000);
+    await settled(tab);
+    const sentNow = stats.sent.slice(sentBefore);
+    const systemsNow = stats.systems.slice(systemsBefore);
+    check('隐私保护：译文正常显示并还原邮箱（占位符不出现在页面上）',
+      !!translated && translated.indexOf('译:') === 0 && translated.indexOf('privacy.qa@example.com') >= 0 && !/__PII_/.test(translated),
+      String(translated).slice(0, 220));
+    check('隐私保护：发给假接口的是占位符，提示词和送翻文本都没有原始邮箱',
+      sentNow.some((one) => String(one).indexOf('__PII_') >= 0) && sentNow.every((one) => String(one).indexOf('privacy.qa@example.com') < 0) && systemsNow.every((one) => String(one).indexOf('privacy.qa@example.com') < 0),
+      JSON.stringify(sentNow));
+    const cacheState = () => swEval("const [s, l] = await Promise.all([chrome.storage.session.get(null), chrome.storage.local.get(null)]); const pick = (all) => Object.keys(all).filter((k) => k.indexOf('dt.cache.v1.') === 0).map((k) => [k, all[k]]); return { session: pick(s), local: pick(l) };");
+    const flushed = await until(async () => { const cs = await cacheState(); return JSON.stringify(cs.session).indexOf('PRIVACY_E2E_NO_DISK') >= 0 ? cs : null; }, 12000);
+    check('隐私保护：session 缓存层保存了这条译文（noDisk 只跳过 local 磁盘层）',
+      !!flushed && JSON.stringify(flushed.session).indexOf('privacy.qa@example.com') >= 0 && JSON.stringify(flushed.session).indexOf('译:') >= 0,
+      'sessionCacheKeys=' + (flushed ? flushed.session.map((row) => String(row[0]).slice(0, 24)).join(',') : 'none'));
+    const localCacheDump = JSON.stringify(flushed ? flushed.local : []);
+    const localAll = await swEval("return await chrome.storage.local.get(null);");
+    const localAllDump = JSON.stringify(localAll);
+    check('隐私保护：chrome.storage.local 的翻译缓存和整份 local 存储都没有原文 / 译文 / 邮箱',
+      !!flushed && !/PRIVACY_E2E_NO_DISK|privacy\.qa@example\.com|__PII_/.test(localCacheDump) && localAllDump.indexOf('PRIVACY_E2E_NO_DISK') < 0 && localAllDump.indexOf('privacy.qa@example.com') < 0,
+      'localCacheKeys=' + (flushed ? flushed.local.map((row) => String(row[0])).join(',') || '(none)' : 'none'));
+  } finally {
+    await send('Target.closeTarget', { targetId: tab.targetId }).catch(() => {});
+    await patchConfig({ uiLang: 'zh', privacyEnabled: false });
+    await clearCache();
+  }
 }
 
 async function customLanguageUiChecks() {
@@ -3918,6 +4152,9 @@ try {
     await inputChecks();
     await popupChecks();
     await popupLocaleChecks();
+    await popupActionChecks();
+    await popupFailureChecks();
+    await privacyNoDiskChecks();
     await medicalChecks();
     await shadowChecks();
     await bilibiliSubtitleChecks(BILI_OFFLINE_URL, true);

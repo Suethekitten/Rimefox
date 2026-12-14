@@ -3,6 +3,7 @@ import test from 'node:test';
 import { makeArea } from './_fake-storage.mjs';
 import { saveConfig, getConfig } from '../lib/config.js';
 import { isKeyFailure } from '../lib/auth-state.js';
+import { RETRY_POLICY } from '../lib/retry.js';
 
 const local = makeArea({ clone: true });
 const session = makeArea({ clone: true });
@@ -98,5 +99,22 @@ test('ordinary permission, rate limit and network errors do not become invalid-K
   await translate();
   assert.equal((await getConfig()).authPaused, false);
   respond = null;
+  assert.equal((await translate()).ok, true);
+});
+
+test('a 429 from the real translate pipeline returns rate_limited and never pauses credentials', async () => {
+  const saved = { ...RETRY_POLICY };
+  Object.assign(RETRY_POLICY, { attempts: 3, baseMs: 1, maxMs: 2 });
+  try {
+    respond = async () => Response.json({ error: { message: 'rate limit exceeded' } }, { status: 429, headers: { 'retry-after': '0' } });
+    const res = await translate();
+    assert.equal(res.errorCode, 'rate_limited');
+    assert.equal(res.rateLimited, true);
+    assert.ok(res.retryAfterMs >= 1000);
+    assert.equal((await getConfig()).authPaused, false);
+  } finally {
+    Object.assign(RETRY_POLICY, saved);
+    respond = null;
+  }
   assert.equal((await translate()).ok, true);
 });

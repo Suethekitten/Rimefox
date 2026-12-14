@@ -798,7 +798,8 @@ function scheduleModelFetch() {
 }
 
 async function fetchModels(manual) {
-  if (currentCfg && currentCfg.authPaused) return;
+  // 取模型列表是只读 GET，不需要鉴权暂停兜底：更新 Key 或手动点「获取模型列表」时都要照常请求，
+  // 成功就显示列表，失败就把错误显示出来。真正发翻译请求的路径仍由后台鉴权闸门拦截。
   const baseUrl = fields.baseUrl.value.trim();
   const apiKey = fields.apiKey.value.trim();
   if (!baseUrl || !apiKey) {
@@ -1236,7 +1237,7 @@ async function saveForm() {
     const one = patch.providerConfig[id];
     return one && isInsecureRemoteEndpoint(one.baseUrl);
   });
-  if (insecure && !confirm('服务商「' + insecure + '」使用明文 HTTP，API Key 会在网络上明文传输。仍要保存吗？')) return;
+  if (insecure && !confirm(t('服务商「' + insecure + '」使用明文 HTTP，API Key 会在网络上明文传输。仍要保存吗？'))) return;
   let saved;
   try {
     saved = await saveConfig(patch);
@@ -1345,6 +1346,9 @@ function showTestBanner(kind, ms, detail) {
   if (detail) {
     const body = document.createElement('span');
     body.className = 'tb-detail';
+    // 失败详情来自 describeError()（固定中文消息 + 服务商原文）。这里写中文原文，由 applyI18n 的
+    // MutationObserver 按词典 / 模式翻译（与其它状态文案一致），切回中文时还能从缓存的原文恢复；
+    // 错误模式只翻固定消息，括号里的服务商技术细节保持原样。
     body.textContent = detail;
     node.appendChild(body);
   }
@@ -1521,7 +1525,7 @@ $('importFile').addEventListener('change', async (event) => {
       const one = patch.providerConfig[id];
       return one && isInsecureRemoteEndpoint(one.baseUrl);
     });
-    if (insecure && !confirm('导入的配置里服务商「' + insecure + '」使用明文 HTTP，API Key 会在网络上明文传输。仍要导入吗？')) return;
+    if (insecure && !confirm(t('导入的配置里服务商「' + insecure + '」使用明文 HTTP，API Key 会在网络上明文传输。仍要导入吗？'))) return;
     const keyReset = clearImportedProviderKeys(patch, currentCfg);
     patch = keyReset.patch;
     const clearedKeys = keyReset.cleared;

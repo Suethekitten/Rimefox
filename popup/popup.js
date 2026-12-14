@@ -176,7 +176,8 @@ function render() {
 
   el.toggle.disabled = false;
   el.toggle.classList.toggle('on', !!status.enabled);
-  setToggle(t(status.busy ? '翻译中…（点此停止）' : status.enabled ? '还原原文' : '翻译此页'));
+  // busy 时点这个按钮实际会停止翻译并整页还原原文（dt:toggle），文案要说清结果
+  setToggle(t(status.busy ? '翻译中…（点此停止并还原原文）' : status.enabled ? '还原原文' : '翻译此页'));
 
   el.modeSeg.querySelectorAll('button').forEach((btn) => {
     btn.disabled = false;
@@ -219,7 +220,7 @@ function render() {
     if (status.safeDegraded) parts.push(t('安全调整 ' + status.safeDegraded));
     if (!parts.length && status.total) parts.push(t('共 ' + status.total + ' 段'));
     count = parts.join(' · ');
-    if (status.failed && status.lastError) detail = t('失败原因：') + status.lastError;
+    if (status.failed && status.lastError) detail = t('失败原因：') + t(status.lastError);
   }
   if (status.enabled && status.inlineOrderFailed) {
     const order = t('链接顺序无法安全重排，已保留原文。可切换双语模式查看译文。');
@@ -709,10 +710,10 @@ async function runQuickTranslate() {
     if (res && res.ok && res.results && typeof res.results[0] === 'string' && res.results[0]) {
       el.quickOut.textContent = res.results[0];
     } else {
-      el.quickOut.textContent = t('翻译失败：') + ((res && res.error) || t('未知错误'));
+      el.quickOut.textContent = t('翻译失败：') + t((res && res.error) || '未知错误');
     }
   } catch (err) {
-    el.quickOut.textContent = t('翻译失败：') + err.message;
+    el.quickOut.textContent = t('翻译失败：') + t(err.message);
   }
 
   el.quickGo.disabled = false;

@@ -2565,7 +2565,8 @@
 
   check('诊断：容器保护后诊断里的单元和真实收集一致', function () {
     return withTemplate('tpl-container-own', 'dual', function () {
-      var units = DT.diagnose(5000).units;
+      // 诊断默认脱敏、不再带 units[].text；这条用例只在本机自检里比对结构，显式要原文预览。
+      var units = DT.diagnose(5000, { raw: true }).units;
       if (units.some(function (u) { return u.text.indexOf('Overview') >= 0 && u.text.indexOf('First child') >= 0; })) {
         return '诊断仍把容器显示成一个单元';
       }

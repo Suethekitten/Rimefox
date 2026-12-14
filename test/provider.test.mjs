@@ -2,7 +2,8 @@
 // 运行：node test/provider.test.mjs
 import assert from 'node:assert/strict';
 
-import { chat, isLengthStop } from '../lib/provider.js';
+import { chat, isLengthStop, CHAT_DEADLINE_MS } from '../lib/provider.js';
+import { RETRY_POLICY, parseRetryAfter, computeBackoff, retryDelayMs } from '../lib/retry.js';
 
 let pass = 0;
 let fail = 0;
@@ -115,6 +116,134 @@ await t('400 拒绝 reasoning_effort：去掉重试；之后同一地址 + 模�
   assert.equal(bodies[2].reasoning_effort, undefined);
   await chat({ ...opts, model: 'o4-mini' });
   assert.equal(bodies[3].reasoning_effort, 'none', '换了模型要重新试');
+});
+
+console.log('\n[Retry-After / 退避 / 截止预算]');
+
+await t('Retry-After 支持秒数（含小数）与 HTTP-date，无效返回 null', () => {
+  assert.equal(parseRetryAfter('2'), 2000);
+  assert.equal(parseRetryAfter('1.5'), 1500);
+  assert.equal(parseRetryAfter('0'), 0);
+  const now = Date.parse('Wed, 21 Oct 2015 07:28:00 GMT');
+  assert.equal(parseRetryAfter('Wed, 21 Oct 2015 07:28:07 GMT', now), 7000);
+  assert.equal(parseRetryAfter('Wed, 21 Oct 2015 07:27:00 GMT', now), 0, '过去的日期按 0 处理');
+  assert.equal(parseRetryAfter('soon'), null);
+  assert.equal(parseRetryAfter(''), null);
+  assert.equal(parseRetryAfter(null), null);
+});
+
+await t('指数退避 + 抖动：有可断言的上下界，Retry-After 优先且封顶', () => {
+  const policy = { baseMs: 100, maxMs: 1000, jitterRatio: 0.5, retryAfterCapMs: 30000 };
+  assert.equal(computeBackoff(1, policy, () => 0), 50, 'attempt 1 下界 = base/2');
+  assert.equal(computeBackoff(1, policy, () => 1), 100, 'attempt 1 上界 = base');
+  assert.equal(computeBackoff(2, policy, () => 1), 200, '指数增长');
+  assert.equal(computeBackoff(3, policy, () => 0), 200);
+  assert.equal(computeBackoff(5, policy, () => 1), 1000, '封顶 maxMs');
+  assert.ok(computeBackoff(4, policy, () => 0) > computeBackoff(3, policy, () => 0), '指数增长而不是线性');
+  assert.equal(retryDelayMs({ attempt: 1, retryAfterMs: 5000, policy, random: () => 0 }), 5000, '尊重服务端 Retry-After');
+  assert.equal(retryDelayMs({ attempt: 1, retryAfterMs: 3600000, policy, random: () => 0 }), 30000, 'Retry-After 等待有上限');
+  assert.equal(retryDelayMs({ attempt: 2, retryAfterMs: null, policy, random: () => 1 }), 200, '没有 Retry-After 用指数退避');
+  assert.equal(RETRY_POLICY.attempts, 3);
+});
+
+await t('429 抛出 ApiError 时带解析后的 retryAfterMs，并按上限封顶', async () => {
+  globalThis.fetch = async () => new Response('{"error":{"message":"rate limit"}}', {
+    status: 429,
+    headers: { 'content-type': 'application/json', 'retry-after': '7' }
+  });
+  let err = null;
+  try {
+    await chat({ ...base, thinkingMode: 'off' });
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err);
+  assert.equal(err.status, 429);
+  assert.equal(err.retryAfterMs, 7000);
+  assert.equal(err.retryable, true, '429 可重试，但不是鉴权失败');
+
+  globalThis.fetch = async () => new Response('rate limited', {
+    status: 429,
+    headers: { 'retry-after': '3600' }
+  });
+  let capped = null;
+  try {
+    await chat({ ...base, thinkingMode: 'off' });
+  } catch (e) {
+    capped = e;
+  }
+  assert.equal(capped.retryAfterMs, RETRY_POLICY.retryAfterCapMs, '超长 Retry-After 封顶');
+
+  let headerDate = null;
+  globalThis.fetch = async () => new Response('rate limited', {
+    status: 429,
+    headers: { 'retry-after': new Date(Date.now() + 5000).toUTCString() }
+  });
+  try {
+    await chat({ ...base, thinkingMode: 'off' });
+  } catch (e) {
+    headerDate = e;
+  }
+  assert.ok(headerDate.retryAfterMs >= 3000 && headerDate.retryAfterMs <= 6000, 'HTTP-date 转成等待毫秒：' + headerDate.retryAfterMs);
+});
+
+await t('默认 deadline 小于主翻译客户端 190s；deadline 已过不发任何请求且不可重试', async () => {
+  assert.ok(CHAT_DEADLINE_MS > 0 && CHAT_DEADLINE_MS < 190000);
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response('{}', { status: 200 });
+  };
+  let err = null;
+  try {
+    await chat({ ...base, thinkingMode: 'off', deadline: Date.now() - 1 });
+  } catch (e) {
+    err = e;
+  }
+  assert.equal(calls, 0, '到点后不应该再发 HTTP');
+  assert.ok(err);
+  assert.equal(err.code, 'deadline_exceeded');
+  assert.equal(err.retryable, false);
+});
+
+await t('fetch 悬挂到 deadline：AbortController 到点中止，返回不可重试的 deadline 错误', async () => {
+  let calls = 0;
+  globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+    calls += 1;
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  });
+  const started = Date.now();
+  let err = null;
+  try {
+    await chat({ ...base, thinkingMode: 'off', deadline: Date.now() + 80, timeoutMs: 60000 });
+  } catch (e) {
+    err = e;
+  }
+  const elapsed = Date.now() - started;
+  assert.equal(calls, 1);
+  assert.ok(err);
+  assert.equal(err.code, 'deadline_exceeded');
+  assert.equal(err.retryable, false);
+  assert.ok(elapsed < 1500, '不能等到 timeoutMs 60s：实际 ' + elapsed + 'ms');
+});
+
+await t('思考回退前检查截止时间：第一次响应已到点，不再发第二次 HTTP', async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    await new Promise((r) => setTimeout(r, 80)); // 模拟忽略 abort、超过 deadline 才回来
+    return new Response(JSON.stringify(reply('', 'length', '想了很久')), { status: 200 });
+  };
+  let err = null;
+  try {
+    await chat({ ...base, thinkingMode: 'auto', deadline: Date.now() + 30 });
+  } catch (e) {
+    err = e;
+  }
+  assert.equal(calls, 1, '到点后不再关思考重发');
+  assert.ok(err);
+  assert.equal(err.code, 'deadline_exceeded');
+  assert.equal(err.retryable, false);
 });
 
 console.log('\n' + pass + ' 通过 / ' + fail + ' 失败');

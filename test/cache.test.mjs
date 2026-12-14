@@ -312,5 +312,91 @@ await t('磁盘层里已有的字幕条目（0.12.6 开发版写入）读到就�
   assert.equal(/dQw4w9WgXcQ/.test(JSON.stringify(local.data)), false);
 });
 
+console.log('\n[noDisk：隐私保护开启时只写内存 / session，不写磁盘]');
+
+await t('set(key, value, { noDisk: true })：内存命中、session 可恢复、磁盘层没有该条目', async () => {
+  const session = fakeArea();
+  const local = fakeArea();
+  const a = createCache({ session, local });
+  await a.ready;
+  const key = makeKey(scope, 'A private short sentence.');
+  a.set(key, '私密短译文', { noDisk: true });
+  assert.equal(a.get(key), '私密短译文', '写入后内存层应命中');
+  await a.flush();
+  assert.deepEqual(cacheKeys(local), [], '磁盘层不应出现任何缓存键');
+  assert.equal(JSON.stringify(local.data).includes('私密短译文'), false, '磁盘层不应出现译文');
+  // 同一次浏览器会话里 service worker 被回收：从 session 层恢复命中
+  const b = createCache({ session, local });
+  await b.ready;
+  assert.equal(b.get(key), '私密短译文', 'session 层应保留 noDisk 条目');
+  // 重启浏览器（session 清空）：磁盘层从未写入，不再命中
+  const c = createCache({ session: fakeArea(), local });
+  await c.ready;
+  assert.equal(c.get(key), undefined, '关浏览器后不应从磁盘命中');
+});
+
+await t('旧调用不变：无第三参数 / {} / { noDisk: false } / 非 true 值仍按原规则写磁盘', async () => {
+  const session = fakeArea();
+  const local = fakeArea();
+  const c = createCache({ session, local });
+  await c.ready;
+  const k1 = makeKey(scope, 'Old two-argument call');
+  const k2 = makeKey(scope, 'Empty options object');
+  const k3 = makeKey(scope, 'Explicit false');
+  const k4 = makeKey(scope, 'Only strict true opts out');
+  c.set(k1, '甲');
+  c.set(k2, '乙', {});
+  c.set(k3, '丙', { noDisk: false });
+  c.set(k4, '丁', { noDisk: 'true' });
+  await c.flush();
+  const b = createCache({ session: fakeArea(), local });
+  await b.ready;
+  assert.equal(b.get(k1), '甲');
+  assert.equal(b.get(k2), '乙');
+  assert.equal(b.get(k3), '丙');
+  assert.equal(b.get(k4), '丁');
+});
+
+await t('同一实例混合写入：普通条目照常落盘，noDisk 条目只留在内存 / session', async () => {
+  const session = fakeArea();
+  const local = fakeArea();
+  const c = createCache({ session, local });
+  await c.ready;
+  const keep = makeKey(scope, 'Public label');
+  const secret = makeKey(scope, 'Private label');
+  c.set(keep, '公开');
+  c.set(secret, '私下', { noDisk: true });
+  await c.flush();
+  const disk = JSON.stringify(local.data);
+  assert.ok(disk.indexOf('公开') >= 0, '普通短文本仍进磁盘层');
+  assert.equal(disk.indexOf('私下'), -1, 'noDisk 条目不应进磁盘层');
+  const afterRestart = createCache({ session: fakeArea(), local });
+  await afterRestart.ready;
+  assert.equal(afterRestart.get(keep), '公开');
+  assert.equal(afterRestart.get(secret), undefined);
+  // session 层里两条都在（同一次浏览器会话不重复付费）
+  const afterWorkerRestart = createCache({ session, local });
+  await afterWorkerRestart.ready;
+  assert.equal(afterWorkerRestart.get(keep), '公开');
+  assert.equal(afterWorkerRestart.get(secret), '私下');
+});
+
+await t('noDisk 不影响长文本与字幕条目的原有分层语义', async () => {
+  const session = fakeArea();
+  const local = fakeArea();
+  const c = createCache({ session, local });
+  await c.ready;
+  const longKey = makeKey(scope, long);
+  const sub = subKey('bilibili|BV1xx411c7mD:1001|track|en', 'Hello there.');
+  c.set(longKey, '长段落译文', { noDisk: true });
+  c.set(sub, '你好。', { noDisk: true });
+  await c.flush();
+  assert.deepEqual(cacheKeys(local), []);
+  const b = createCache({ session, local });
+  await b.ready;
+  assert.equal(b.get(longKey), '长段落译文');
+  assert.equal(b.get(sub), '你好。');
+});
+
 console.log('\n' + pass + ' 通过 / ' + fail + ' 失败');
 if (fail) process.exit(1);

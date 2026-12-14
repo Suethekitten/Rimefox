@@ -34,6 +34,7 @@ import { makeKey } from '../lib/cache.js';
 import {
   normalizeDocumentContext,
   contextForTexts,
+  contextFingerprint,
   contextPrompt
 } from '../lib/professional/context.js';
 import {
@@ -390,11 +391,20 @@ t('contextForTexts：批次里已有的相邻段落不再重复；缩写只留�
   assert.equal(out.abbreviations.OS, undefined);
 });
 
-t('AI 上下文：指纹随标题 / 相邻段落变化；预算裁剪优先丢相邻段落', () => {
+t('AI 上下文：指纹是带版本前缀的摘要，随标题 / 章节 / 相邻段落 / 缩写变化，且不含原文', () => {
   const base = aiContextForTexts(context, ['PFS was assessed.']);
   const fp = aiContextFingerprintData(base);
-  assert.ok(fp.startsWith('1:'));
+  assert.match(fp, /^2:h1:[0-9a-f]{32}$/);
+  assert.equal(fp, aiContextFingerprintData(aiContextForTexts(context, ['PFS was assessed.'])), '同输入同输出');
+  for (const raw of ['Oncology trial', 'Methods', 'Results', 'progression-free survival', 'The trial enrolled 39 patients.', 'Adverse events were monitored.']) {
+    assert.equal(fp.includes(raw), false, '缓存指纹不应包含上下文原文：' + raw);
+  }
   assert.notEqual(fp, aiContextFingerprintData(aiContextForTexts({ ...context, title: 'Other' }, ['PFS was assessed.'])));
+  assert.notEqual(fp, aiContextFingerprintData(aiContextForTexts({ ...context, headings: ['Methods', 'Discussion'] }, ['PFS was assessed.'])));
+  assert.notEqual(fp, aiContextFingerprintData(aiContextForTexts({ ...context, abbreviations: { PFS: 'patient functional score' } }, ['PFS was assessed.'])));
+  assert.notEqual(fp, aiContextFingerprintData(aiContextForTexts({ ...context, adjacent: ['A different neighbouring paragraph.'] }, ['PFS was assessed.'])));
+  assert.equal(aiContextFingerprintData({}), 'none');
+  assert.equal(aiContextFingerprintData(aiContextForTexts({}, ['PFS was assessed.'])), 'none');
   const huge = aiContextForTexts({
     title: 'T', headings: Array.from({ length: 6 }, (_, i) => 'Heading ' + i),
     abbreviations: Object.fromEntries(Array.from({ length: 20 }, (_, i) => ['AB' + i, 'Long name ' + i])),
@@ -424,12 +434,31 @@ t('AI 缓存身份：开启 / 关闭 / 上下文变化都不同；关闭时不�
   const data = aiContextForTexts(context, ['PFS was assessed.']);
   const aiOn = makeKey({ ...base, ai: 'ai-v1:on:' + aiContextFingerprintData(data) }, 'x');
   const aiOff = makeKey(base, 'x');
+  // 普通模式（AI 关闭）的旧键逐字不变。
+  assert.equal(aiOff, 'v1|zh-CN|plain|m|h|none\nx');
+  assert.equal(makeKey({ ...base, ai: '' }, 'x'), aiOff);
   assert.notEqual(aiOn, aiOff);
+  assert.equal(aiOn.includes('Oncology trial'), false, '缓存键里不应出现上下文标题原文');
+  assert.equal(aiOn.includes('progression-free survival'), false, '缓存键里不应出现缩写定义原文');
   const changed = makeKey({ ...base, ai: 'ai-v1:on:' + aiContextFingerprintData(aiContextForTexts({ ...context, title: 'Other' }, ['PFS was assessed.'])) }, 'x');
   assert.notEqual(aiOn, changed);
 });
 
 console.log('\n[专业上下文兼容]');
+
+t('专业上下文指纹：摘要不含标题 / 章节 / 相邻正文 / 缩写原文，同输入同输出、不同上下文不同', () => {
+  const fp = contextFingerprint(context, ['PFS was assessed.']);
+  assert.match(fp, /^2:h1:[0-9a-f]{32}$/);
+  assert.equal(fp, contextFingerprint(context, ['PFS was assessed.']), '同输入同输出');
+  for (const raw of ['Oncology trial', 'Methods', 'Results', 'progression-free survival', 'The trial enrolled 39 patients.', 'Adverse events were monitored.']) {
+    assert.equal(fp.includes(raw), false, '缓存指纹不应包含上下文原文：' + raw);
+  }
+  assert.notEqual(fp, contextFingerprint({ ...context, title: 'Another paper' }, ['PFS was assessed.']));
+  assert.notEqual(fp, contextFingerprint({ ...context, headings: ['Methods', 'Discussion'] }, ['PFS was assessed.']));
+  assert.notEqual(fp, contextFingerprint({ ...context, abbreviations: { PFS: 'patient functional score' } }, ['PFS was assessed.']));
+  assert.notEqual(fp, contextFingerprint({ ...context, adjacent: ['A different neighbouring paragraph.'] }, ['PFS was assessed.']));
+  assert.equal(contextFingerprint({}, ['x']), contextFingerprint(null, ['x']), '空上下文摘要稳定');
+});
 
 t('专业 contextPrompt 在带 adjacent 时仍输出单一数据块；旧字段不变', () => {
   const p = contextPrompt(context, ['PFS was assessed.']);

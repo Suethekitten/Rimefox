@@ -20,6 +20,10 @@
   var debounceTimer = 0;
   var clickScanTimer = 0;
   var clickScanShadowTimer = 0;
+  var hoverTimer = 0;
+  // 看门狗只在 running 时存在；200s 没有任何批次返回才复位（语义与原来的 5s 轮询一致）。
+  var watchdogTimer = 0;
+  var WATCHDOG_IDLE_MS = 200000;
   var lastUrl = location.href;
   var urlTimer = 0;
   var running = false;
@@ -612,6 +616,17 @@
     return plan.delay;
   }
 
+  // 后台限流 / 预算耗尽是终止性失败：计为失败，但不再进入 5/15/45 自动退避重试，
+  // 也不安排补扫定时器。记录置为已放弃，直到源文本变化或用户明确重译 / 改配置
+  // （resetFailures）才重新收集。超时 / 网络错误仍走 noteFailure。
+  function noteTerminalFailure(unit) {
+    var prev = unitState(failures, unit);
+    if (!prev) DT.state.failed += 1;
+    var count = prev && prev.text === unit.text ? prev.count + 1 : 1;
+    if (count <= DT.RETRY_DELAYS.length) count = DT.RETRY_DELAYS.length + 1;
+    setUnitState(failures, unit, { text: unit.text, count: count, until: 0, abandoned: true });
+  }
+
   function clearFailure(unit) {
     var had = unitState(failures, unit);
     if (!had) return;
@@ -648,6 +663,39 @@
     if (DT.bumpGeneration) DT.bumpGeneration();
     running = false;
     lastBeat = 0;
+    disarmWatchdog();
+  }
+
+  function disarmWatchdog() {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = 0;
+    }
+  }
+
+  // 每批返回 / 让出主线程时调用：续期看门狗。只有 running 时才存在计时器。
+  function armWatchdog() {
+    disarmWatchdog();
+    if (!running || !lastBeat) return;
+    var wait = lastBeat + WATCHDOG_IDLE_MS - Date.now();
+    if (wait < 0) wait = 0;
+    watchdogTimer = setTimeout(function () {
+      watchdogTimer = 0;
+      if (!running || !lastBeat) return;
+      if (Date.now() - lastBeat < WATCHDOG_IDLE_MS) {
+        armWatchdog();
+        return;
+      }
+      DT.log('watchdog: 翻译卡住，强制复位');
+      cancelRun();
+      DT.toast('翻译长时间没有响应，已复位并重新开始。');
+      scheduleIncremental();
+    }, wait);
+  }
+
+  function beat() {
+    lastBeat = Date.now();
+    armWatchdog();
   }
 
   // 上下文只影响翻译参考时，不取消在途 / 不重翻整页：标记过期，后续新任务用新上下文。
@@ -676,7 +724,7 @@
     running = true;
     runId += 1;
     var myRun = runId;
-    lastBeat = Date.now();
+    beat();
     var retryIn = 0; // 本轮结束后多久补扫一次（有段落在退避中时）
     var collectedFull = false; // 本轮收集是否达到上限
     var progressed = false; // 本轮是否有单元完成或失败
@@ -777,7 +825,7 @@
         }
         var fail = unitState(failures, unit);
         if (fail && fail.text === unit.text) {
-          if (fail.count > DT.RETRY_DELAYS.length) return false; // 已放弃
+          if (fail.abandoned || fail.count > DT.RETRY_DELAYS.length) return false; // 已放弃（限流 / 预算耗尽 / 退避轮完）
           if (now < fail.until) {
             wantRetry(fail.until - now); // 还在退避中：这轮跳过，到点再来
             return false;
@@ -786,7 +834,7 @@
         return true;
       }, { cancelled: function () { return cancelled() || location.href !== scanUrl; }, onYield: function () {
         scanYielded = true;
-        lastBeat = Date.now();
+        beat();
       } });
       if (cancelled()) return;
       if (!collected) { dirty = true; return; }
@@ -1082,9 +1130,10 @@
         }
       }
 
-      function markFailed(batch) {
+      function markFailed(batch, terminal) {
         batch.forEach(function (seg) {
           queue[seg.ui].failed = true;
+          if (terminal) queue[seg.ui].terminalFailure = true;
         });
       }
 
@@ -1133,7 +1182,7 @@
           );
         } catch (err) {
           if (cancelled()) return;
-          lastBeat = Date.now();
+          beat();
           DT.log('send failed', err);
           markFailed(batch);
           DT.state.lastError = err && err.message ? err.message : String(err);
@@ -1154,9 +1203,11 @@
             markContextStale();
           }
         }
-        lastBeat = Date.now();
+        beat();
+        // 后台限流 / 预算耗尽：本批失败单元封存，成功单元照常注入；超时 / 网络错误仍是 null/异常，走原退避。
+        var terminal = !!(res && (res.rateLimited || res.errorCode === 'rate_limited' || res.errorCode === 'budget_exhausted'));
         if (!res || !res.results) {
-          markFailed(batch);
+          markFailed(batch, terminal);
           if (res && res.error) {
             DT.state.lastError = res.error;
             DT.log('batch error', res.error);
@@ -1212,6 +1263,7 @@
             // 以前这里也记成"跳过"，结果全部失败时弹的是"已翻译 N 段"。
             // 槽位留空：本轮不注入，本轮结束后按退避表安排重试。
             queue[seg.ui].failed = true;
+            if (terminal) queue[seg.ui].terminalFailure = true;
           }
         });
         if (DT.beginRenderCache) DT.beginRenderCache();
@@ -1249,7 +1301,8 @@
       if (!cancelled()) {
         queue.forEach(function (unit) {
           if (unit.failed) {
-            wantRetry(noteFailure(unit));
+            if (unit.terminalFailure) noteTerminalFailure(unit);
+            else wantRetry(noteFailure(unit));
             progressed = true;
           } else if (unit.done) {
             clearFailure(unit);
@@ -1299,6 +1352,7 @@
       if (!cancelled()) {
         running = false;
         lastBeat = 0;
+        disarmWatchdog();
         if (retryIn) scheduleRetry(retryIn);
         // 这轮收满了上限（超长页面）：接着收下一批。
         // 0.4.2 起观察器不再被自己插的译文触发，没有这一步时超出上限的部分永远不会翻。
@@ -1349,6 +1403,8 @@
     applyConfigTarget();
     applySelectedStyle(cfg);
     DT.state.enabled = true;
+    // 首次真正开启翻译才挂观察器 / 轮询 / 补扫监听；重开幂等（startScanning 内部去重）。
+    startScanning();
     DT.send({ type: 'resume:set', value: true }).catch(function () {});
     publishFrameState();
     detectForeignTranslator();
@@ -1399,6 +1455,8 @@
     outputFails = new WeakMap();
     failureLog = [];
     resetFailures();
+    // 禁用 / 还原：停掉全文档观察器、URL 轮询、看门狗与滚动 / 点击 / 悬停补扫。
+    stopScanning();
     applyChrome();
     if (!embedded) DT.toast('已还原原文');
     return summarize();
@@ -1484,6 +1542,7 @@
   var incrementalDue = 0;
   function scheduleIncremental() {
     if (!DT.state.enabled || (DT.state.config && DT.state.config.authPaused)) return;
+    if (!scanningStarted) startScanning();
     debugStats.incrementalScanCount += 1;
     // 防抖，但要有上限：持续更新的页面（聊天 / 论坛 / 直播）每次变动都重置 600ms，
     // 会永远等不到翻译。第一次变动定一个截止时间，之后只提前不推迟。
@@ -1503,36 +1562,27 @@
 
   // 悬停/聚焦时补扫：下拉菜单、浮层往往是 hover 时才把内容塞进 DOM，
   // 光靠 MutationObserver 会漏（有的站点只改 class 不改结构）。
+  function hoverPoke(target) {
+    if (!DT.state.enabled || !target || target.nodeType !== 1) return;
+    if (!target.closest) return;
+    var menu = target.closest(
+      '[role="menu"],[role="listbox"],[role="dialog"],[class*="dropdown"],[class*="popup"],[class*="menu"],[class*="submenu"],[class*="tooltip"]'
+    );
+    if (!menu) return;
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(function () {
+      hoverTimer = 0;
+      if (DT.state.enabled && !running) translatePage({ silent: true });
+    }, 400);
+  }
+
+  function onHoverRescan(event) {
+    hoverPoke(event.target);
+  }
+
   function bindHoverRescan() {
-    var hoverTimer = 0;
-
-    function poke(target) {
-      if (!DT.state.enabled || !target || target.nodeType !== 1) return;
-      if (!target.closest) return;
-      var menu = target.closest(
-        '[role="menu"],[role="listbox"],[role="dialog"],[class*="dropdown"],[class*="popup"],[class*="menu"],[class*="submenu"],[class*="tooltip"]'
-      );
-      if (!menu) return;
-      clearTimeout(hoverTimer);
-      hoverTimer = setTimeout(function () {
-        if (DT.state.enabled && !running) translatePage({ silent: true });
-      }, 400);
-    }
-
-    document.addEventListener(
-      'mouseover',
-      function (event) {
-        poke(event.target);
-      },
-      true
-    );
-    document.addEventListener(
-      'focusin',
-      function (event) {
-        poke(event.target);
-      },
-      true
-    );
+    document.addEventListener('mouseover', onHoverRescan, true);
+    document.addEventListener('focusin', onHoverRescan, true);
   }
 
   // 站点会克隆整块内容（轮播、动画、骨架屏），克隆时把我们的译文节点
@@ -1668,6 +1718,12 @@
     }, 1000);
   }
 
+  function unwatchUrl() {
+    if (!urlTimer) return;
+    clearInterval(urlTimer);
+    urlTimer = 0;
+  }
+
   // 中途重建：作废在途的一轮（它回来的结果会被丢弃），清空重来
   function startOver(reason) {
     debugStats.startOverCount += 1;
@@ -1705,50 +1761,50 @@
 
   // 点击触发的补扫：Tab 切换、折叠面板、弹层往往只切 class/style，
   // 不产生 DOM 插入，MutationObserver 抓不到。点完 300ms 主动扫一次。
-  function bindClickRescan() {
-    document.addEventListener(
-      'click',
-      function (event) {
+  function onClickRescan(event) {
+    if (!DT.state.enabled) return;
+    var target = event.target;
+    if (!target || !target.closest) return;
+    if (target.closest('[data-dt-ui]')) return;
+    // 地图、视频、画布、滑块上的点击不会露出正文；以前每次都会整页重扫。
+    if (target.closest('video, canvas, iframe, [role="slider"], input[type="range"], select, textarea, ' +
+      '[class*="video-player"], [class*="leaflet"], [class*="gm-style"], [class*="mapboxgl"], [class*="maplibre"]')) return;
+    // 只处理可能切换内容的控件，普通空白或正文点击交给 MutationObserver。
+    if (!target.closest(
+      'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="option"], ' +
+      'summary, details, label, [aria-expanded], [aria-controls], ' +
+      '[class*="menu"], [class~="tab"], [class*="tabs"], [class*="tab-"], [class*="-tab"], ' +
+      '[class*="toggle"], [class*="dropdown"]'
+    )) return;
+    // 连续点击（表头排序、快速切 Tab）只保留最后一次，不叠加多次全页扫描。
+    clearTimeout(clickScanTimer);
+    clickScanTimer = setTimeout(function () {
+      clickScanTimer = 0;
+      if (!DT.state.enabled) return;
+      if (running) {
+        dirty = true;
+        return;
+      }
+      translatePage({ silent: true });
+    }, 300);
+    // B 站楼中楼回复通常在点击后异步加载；300ms 时可能还没进 DOM。
+    // 只在启用 Shadow DOM 的站点补一次 1.2s 后的增量扫描，不为每个 thread 建 Observer。
+    if (DT.shadow && DT.shadow.active && DT.shadow.active()) {
+      clearTimeout(clickScanShadowTimer);
+      clickScanShadowTimer = setTimeout(function () {
+        clickScanShadowTimer = 0;
         if (!DT.state.enabled) return;
-        var target = event.target;
-        if (!target || !target.closest) return;
-        if (target.closest('[data-dt-ui]')) return;
-        // 地图、视频、画布、滑块上的点击不会露出正文；以前每次都会整页重扫。
-        if (target.closest('video, canvas, iframe, [role="slider"], input[type="range"], select, textarea, ' +
-          '[class*="video-player"], [class*="leaflet"], [class*="gm-style"], [class*="mapboxgl"], [class*="maplibre"]')) return;
-        // 只处理可能切换内容的控件，普通空白或正文点击交给 MutationObserver。
-        if (!target.closest(
-          'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="option"], ' +
-          'summary, details, label, [aria-expanded], [aria-controls], ' +
-          '[class*="menu"], [class~="tab"], [class*="tabs"], [class*="tab-"], [class*="-tab"], ' +
-          '[class*="toggle"], [class*="dropdown"]'
-        )) return;
-        // 连续点击（表头排序、快速切 Tab）只保留最后一次，不叠加多次全页扫描。
-        clearTimeout(clickScanTimer);
-        clickScanTimer = setTimeout(function () {
-          if (!DT.state.enabled) return;
-          if (running) {
-            dirty = true;
-            return;
-          }
-          translatePage({ silent: true });
-        }, 300);
-        // B 站楼中楼回复通常在点击后异步加载；300ms 时可能还没进 DOM。
-        // 只在启用 Shadow DOM 的站点补一次 1.2s 后的增量扫描，不为每个 thread 建 Observer。
-        if (DT.shadow && DT.shadow.active && DT.shadow.active()) {
-          clearTimeout(clickScanShadowTimer);
-          clickScanShadowTimer = setTimeout(function () {
-            if (!DT.state.enabled) return;
-            if (running) {
-              dirty = true;
-              return;
-            }
-            translatePage({ silent: true });
-          }, 1200);
+        if (running) {
+          dirty = true;
+          return;
         }
-      },
-      true
-    );
+        translatePage({ silent: true });
+      }, 1200);
+    }
+  }
+
+  function bindClickRescan() {
+    document.addEventListener('click', onClickRescan, true);
   }
 
   // 检测页面上是否已经有"别的翻译器"在工作。
@@ -1826,12 +1882,18 @@
     // The service worker checks both this frame URL and the top-level site rule.
     var res = await DT.send({ type: 'frames:get' }, 5000).catch(function () { return null; });
     if (seq !== frameSync || url !== location.href || !res || !res.ok) return;
-    if (res.configured) watchUrl();
+    // 同站但路径尚未命中 frameMatches：靠 1s URL 轮询发现 SPA 路由进入规则覆盖的路径。
+    if (res.configured && !res.state) watchUrl();
     var next = res.state;
     if (!next || !next.enabled) {
       frameState = null;
       frameUrl = '';
       if (DT.state.enabled) disable();
+      else stopScanning();
+      // 子帧关闭（state 明确为未启用）：观察器 / URL 轮询 / 看门狗 / 补扫全部停掉，等顶层重开广播。
+      // 只有“路径尚未命中规则”的 configured 帧保留轻量 URL 轮询以同步 SPA 路由；
+      // 观察器 / 看门狗 / 滚动点击悬停补扫都已经在 stopScanning() 里停掉。
+      if (res.configured && !res.state) watchUrl();
       return;
     }
     if (DT.state.enabled && frameUrl === url && JSON.stringify(next) === JSON.stringify(frameState)) {
@@ -2011,6 +2073,7 @@
     // 明确的重翻动作：此时才把用户选中的风格 / 最新强度应用到本页。
     if (msg.type === 'dt:retranslate') {
       DT.state.enabled = true;
+      startScanning();
       applyConfigTarget();
       applySelectedStyle(DT.state.config);
       startOver();
@@ -2040,21 +2103,9 @@
     return false;
   });
 
-  // 看门狗：MV3 的 service worker 可能被回收，此时 sendMessage 的 Promise
-  // 可能永远不 resolve，running 会卡死（面板一直显示"翻译中… 0 / ? 段"）。
-  // 判据是"多久没有任何批次返回"：DT.send 自带 90s 超时，正常情况下每批最迟 90s 就有结果，
-  // 这里多留 10s 余量。复位后不留下任何"中止"状态，翻译保持开启并自动重来。
-  function startWatchdog() {
-    setInterval(function () {
-      if (!running || !lastBeat) return;
-      // 高于内容脚本 190s / 后台单请求 180s 的上限，避免后台还在生成就被看门狗复位重发
-      if (Date.now() - lastBeat < 200000) return;
-      DT.log('watchdog: 翻译卡住，强制复位');
-      cancelRun();
-      DT.toast('翻译长时间没有响应，已复位并重新开始。');
-      scheduleIncremental();
-    }, 5000);
-  }
+  // 看门狗已改为 armWatchdog() / beat()：只在 running 时挂一个 200s 的 setTimeout，
+  // 每批返回 / 让出主线程就续期，结束 / 取消 / 禁用时清掉，不再永久占用一个 5s interval。
+  // 判据仍是"多久没有任何批次返回"：DT.send 自带 190s 超时，这里多留 10s 余量。
 
   // 从 bfcache 返回（浏览器的前进/后退）：DOM 是旧的，状态可能已被冻结打断
   window.addEventListener('pageshow', function (event) {
@@ -2071,13 +2122,60 @@
     startObserver();
     bindHoverRescan();
     bindClickRescan();
-    document.addEventListener('toggle', scheduleIncremental, true);
+    document.addEventListener('toggle', onToggleScan, true);
     // 滚动 / 改窗口大小后，待翻队列按新的可视区重新排序。
     // 用捕获阶段：很多站点是页面里某个容器在滚，scroll 事件不冒泡
     document.addEventListener('scroll', onViewChange, { capture: true, passive: true });
     window.addEventListener('resize', onViewChange, { passive: true });
     watchUrl();
-    startWatchdog();
+  }
+
+  function onToggleScan() {
+    scheduleIncremental();
+  }
+
+  // 停掉全文档观察器、URL 轮询、看门狗与所有补扫监听 / 计时器。startScanning() 可幂等重开。
+  function stopScanning() {
+    var wasStarted = scanningStarted;
+    scanningStarted = false;
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch (err) {
+        /* 忽略 */
+      }
+      observer = null;
+    }
+    if (wasStarted) {
+      if (DT.shadow && DT.shadow.setChangeHandler) DT.shadow.setChangeHandler(null);
+      try {
+        document.removeEventListener('toggle', onToggleScan, true);
+        document.removeEventListener('scroll', onViewChange, true);
+        document.removeEventListener('mouseover', onHoverRescan, true);
+        document.removeEventListener('focusin', onHoverRescan, true);
+        document.removeEventListener('click', onClickRescan, true);
+        window.removeEventListener('resize', onViewChange);
+      } catch (err) {
+        /* 测试夹具可能没有 removeEventListener */
+      }
+    }
+    unwatchUrl();
+    clearTimeout(hoverTimer);
+    hoverTimer = 0;
+    clearTimeout(clickScanTimer);
+    clickScanTimer = 0;
+    clearTimeout(clickScanShadowTimer);
+    clickScanShadowTimer = 0;
+    clearTimeout(debounceTimer);
+    debounceTimer = 0;
+    incrementalDue = 0;
+    clearTimeout(lazyTimer);
+    lazyTimer = 0;
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    retryAt = 0;
+    disarmWatchdog();
+    dirty = false;
   }
 
   // ---------------- 启动 ----------------
@@ -2087,7 +2185,6 @@
       await syncFrame();
       return;
     }
-    startScanning();
     bindHotkey();
     bindInputHotkey();
 

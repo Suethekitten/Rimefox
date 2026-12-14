@@ -2,7 +2,8 @@
 import { getConfig, saveConfig, activeConfig, styleById, providerChoices, resolveInputTarget, languageInfoFor, languageOptions, customLanguageFingerprint, normalizeTargetLang, styleFingerprint, normalizeIntensity, publicConfig, hotkeyLabel } from './lib/config.js';
 import { systemPrompt, temperatureFor, promptFingerprint, hasKeepMarks } from './lib/prompt.js';
 import { looksUntranslatedForTarget } from './lib/lang-guard.js';
-import { chat, ApiError } from './lib/provider.js';
+import { chat, ApiError, CHAT_DEADLINE_MS } from './lib/provider.js';
+import { RETRY_POLICY, PAGE_BUDGET, computeBackoff, retryDelayMs } from './lib/retry.js';
 import { parseArray, parseAlignedArray, parseArrayFromReasoning, isRunaway, normalizeTranslationBreaks, leaksWrapper } from './lib/parse.js';
 import {
   matchGlossary,
@@ -76,6 +77,45 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// 一条 translate 消息的统一绝对截止预算：排队、每批重试、思考回退、严格复核共用同一份时间。
+// 必须小于 content/core.js 的 DT.send 190s 客户端超时，留出回包与释放余量。
+// （导出对象便于测试临时调小，不要在生产代码里改它。）
+export const TRANSLATE_LIMITS = { deadlineMs: CHAT_DEADLINE_MS };
+
+// 与 content 约定的限流文案：N 按 retryAfterMs 向上取整，至少 1 秒。
+function rateLimitText(retryAfterMs) {
+  const seconds = Math.max(1, Math.ceil((Number(retryAfterMs) || 0) / 1000));
+  return '接口限流，已暂停自动重试，请稍后再试（约 ' + seconds + ' 秒）';
+}
+
+// 预算耗尽统一错误：code=budget_exhausted 不可重试；具体是字幕预算还是普通整页预算由 detail 区分，
+// 响应里的 errorCode 仍按原契约（字幕保持 subtitle_budget / subtitle_budget_unavailable）。
+function budgetLimitError(message, detail) {
+  const err = new ApiError(message || '本页翻译请求已达本页上限，已暂停自动翻译', 0, detail === undefined ? 'page-budget' : detail);
+  err.code = 'budget_exhausted';
+  err.retryable = false;
+  return err;
+}
+
+// 批次最终因 429 失败时的统一标注：给 content 的 rateLimited / retryAfterMs 字段与中文文案。
+function finalizeBatchError(err, attempts) {
+  if (!err) return new ApiError('翻译失败', 0, '');
+  if (Number(err.status) !== 429) return err;
+  const headerMs = Number(err.retryAfterMs);
+  const fallback = computeBackoff(Math.max(1, attempts || 1), RETRY_POLICY);
+  const raw = Number.isFinite(headerMs) && headerMs > 0 ? headerMs : fallback;
+  const cap = Math.max(1000, Number(RETRY_POLICY.retryAfterCapMs) || 30000);
+  const ms = Math.min(Math.max(1000, Math.round(raw)), cap);
+  err.retryAfterMs = ms;
+  err.rateLimited = true;
+  err.retryable = false;
+  // 响应里的 errorCode 统一由 handleTranslate 按优先级计算；这里给内部错误一个稳定 code。
+  err.code = 'rate_limited';
+  err.message = rateLimitText(ms);
+  err.detail = '';
+  return err;
+}
+
 // Match terms and professional context against the actual translatable wording,
 // not marker bytes. Opaque k atoms stay empty: no local protected value is read.
 function inlineVisible(text) {
@@ -108,11 +148,13 @@ function isSubstantialSource(text) {
 // style：趣味翻译风格（lib/config.js 的 STYLES），普通翻译为 'plain'
 // policy：{ languageInfo, intensity, aiContext }，只影响提示词与缓存身份，不额外发起请求。
 // inlineProtocol：A 的 <fN> 行内语义协议；与 B 的 languageInfo / intensity / aiContext 同时生效。
-async function translateBatchWithRetry(texts, target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend) {
+// spend：字幕预算或普通整页预算的预支器；deadline：整条消息共享的绝对截止时间戳。
+async function translateBatchWithRetry(texts, target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend, deadline) {
   let attempt = 0;
   let lastErr = null;
   const temperature = temperatureFor(cfg, style);
   let mismatch = false;
+  const maxAttempts = Math.max(1, Number(RETRY_POLICY.attempts) || 3);
   // 本批命中的用户术语（没命中就是空数组，提示词里不会多出术语段）
   const hits = matchGlossary(glossary, inlineProtocol ? texts.map(inlineVisible) : texts);
   const professionalPrompt = professional.prompt(texts, hits);
@@ -127,17 +169,17 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
   };
   // 段落里有网页标明不翻译的内容（<kN> 保留标记）：提示词加一段「原样照抄」
   const keepMarked = hasKeepMarks(texts);
-  while (attempt < 3 && !mismatch) {
+  while (attempt < maxAttempts && !mismatch) {
     attempt += 1;
     if (attempt > 1) usageStats.retry();
     const meta = {};
     let reserved = null;
     try {
-      // 字幕请求：发之前先占额度（一次 chat 最多 2 次 HTTP），发完按实际次数回填。
+      // 付费请求：发之前先占额度（一次 chat 最多 2 次 HTTP），发完按实际次数回填。
       // 额度不够就抛，本轮不发送；调用方会把它当成整批失败并通知内容脚本停掉自动翻译。
       if (spend) {
         reserved = spend.reserve(MAX_HTTP_PER_CHAT, texts.reduce((n, one) => n + String(one || '').length, 0));
-        if (!reserved) throw new ApiError('字幕翻译请求已达本页上限，已暂停自动翻译', 0, 'subtitle-budget');
+        if (!reserved) throw spend.limitError();
       }
       const active = activeConfig(cfg);
       const raw = await chat({
@@ -152,6 +194,7 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
         thinkingExtra: cfg.thinkingExtra,
         maxTokens: Math.min(8000, 512 + texts.join('').length * 2),
         timeoutMs: Number(cfg.timeoutMs) || 60000,
+        deadline,
         messages: [
           { role: 'system', content: systemPrompt(target, style, hits, cfg.customPrompt, privacyMasked, align, keepMarked, professionalPrompt, promptOptions) },
           { role: 'user', content: JSON.stringify(texts) }
@@ -172,7 +215,7 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
       mismatch = texts.length > 1;
     } catch (err) {
       // 预算用尽不是模型错误：不重试、不拆批，直接把这条原因交回去。
-      if (err && err.detail === 'subtitle-budget') throw err;
+      if (err && (err.code === 'budget_exhausted' || err.detail === 'subtitle-budget' || err.detail === 'page-budget')) throw err;
       // content 为空、但思考过程里有答案（推理模型偶尔把最终数组写进 reasoning_content）：从里面捞
       if (err && err.code === 'empty_content') {
         const salvaged = parseArrayFromReasoning(err.reasoningText, texts);
@@ -180,7 +223,8 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
       }
       lastErr = err;
       const status = err && err.status ? err.status : 0;
-      const retriable = status === 0 || status === 429 || status >= 500;
+      // 截止时间到期等明确不可重试的错误（retryable=false）立即停止，不再叠加尝试。
+      const retriable = !!(err && err.retryable !== false) && (status === 0 || status === 429 || status >= 500);
       if (!retriable) {
         usageStats.failure();
         throw err;
@@ -196,7 +240,19 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
         usageStats.finish(reason);
       });
     }
-    if (attempt < 3 && !mismatch) await sleep(700 * attempt);
+    if (attempt >= maxAttempts || mismatch) break;
+    // 重试前按 Retry-After（429）或指数退避 + 抖动决定等待；剩余截止预算不够就停止。
+    const now = Date.now();
+    // 429 与 5xx（如 503 Service Unavailable）都可以带 Retry-After，统一尊重并封顶。
+    const headerMs = lastErr && lastErr.retryAfterMs !== null && lastErr.retryAfterMs !== undefined && Number.isFinite(Number(lastErr.retryAfterMs))
+      ? Number(lastErr.retryAfterMs)
+      : null;
+    const wait = retryDelayMs({ attempt, retryAfterMs: headerMs, policy: RETRY_POLICY });
+    if (Number.isFinite(Number(deadline)) && Number(deadline) - now <= wait) {
+      if (lastErr) lastErr.retryable = false;
+      break;
+    }
+    await sleep(wait);
   }
   if (mismatch) {
     usageStats.split();
@@ -209,12 +265,12 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
     let leftErr = null;
     let rightErr = null;
     try {
-      left = await translateBatchWithRetry(texts.slice(0, mid), target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend);
+      left = await translateBatchWithRetry(texts.slice(0, mid), target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend, deadline);
     } catch (err) {
       leftErr = err;
     }
     try {
-      right = await translateBatchWithRetry(texts.slice(mid), target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend);
+      right = await translateBatchWithRetry(texts.slice(mid), target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend, deadline);
     } catch (err) {
       rightErr = err;
     }
@@ -222,12 +278,16 @@ async function translateBatchWithRetry(texts, target, cfg, style, glossary, priv
     if (!left && !right) throw leftErr || rightErr || new ApiError('翻译失败', 0, '');
     const out = new Array(texts.length).fill(null);
     const outAligns = new Array(texts.length).fill(null);
+    const outErrors = new Array(texts.length).fill(null);
     if (left) left.texts.forEach((value, i) => { out[i] = value; outAligns[i] = left.aligns[i] || null; });
+    else for (let i = 0; i < mid; i += 1) outErrors[i] = leftErr || new ApiError('其中一部分译文失败，稍后重试', 0, '');
     if (right) right.texts.forEach((value, i) => { out[mid + i] = value; outAligns[mid + i] = right.aligns[i] || null; });
-    return { texts: out, aligns: outAligns };
+    else for (let i = mid; i < texts.length; i += 1) outErrors[i] = rightErr || new ApiError('其中一部分译文失败，稍后重试', 0, '');
+    // errors：失败那一半的真实原因（可能是最终 429），供上层区分 rate_limited 与其它失败。
+    return { texts: out, aligns: outAligns, errors: outErrors };
   }
   usageStats.failure();
-  throw lastErr || new ApiError('翻译失败', 0, '');
+  throw finalizeBatchError(lastErr || new ApiError('翻译失败', 0, ''), attempt);
 }
 
 // 服务商错误原文会转给内容脚本并显示在网页可读的 toast 里：先抹掉看起来像密钥的串，
@@ -348,6 +408,9 @@ async function subtitleSpendFor(sender) {
     saveSubtitleBudget(SUBTITLE_BUDGET_GLOBAL, globalState, force);
   };
   return {
+    detail: 'subtitle-budget',
+    message: '字幕翻译请求已达本页上限，已暂停自动翻译',
+    limitError() { return budgetLimitError('字幕翻译请求已达本页上限，已暂停自动翻译', 'subtitle-budget'); },
     blocked() { return stopped; },
     reserve(requests, chars) {
       if (stopped) return null;
@@ -378,7 +441,102 @@ async function subtitleSpendFor(sender) {
   };
 }
 
+// ---------------- 普通整页 / 阅读器付费预算 ----------------
+// 与字幕预算完全独立的一套账本：只有带 tabId 的普通 translate（整页 / 划词 / 输入框 / 阅读器 / 严格复核）
+// 才走这里，字幕请求仍只走 subtitle-budget:*，互不影响。同样复用 lib/subtitle-budget.js 的滑窗纯函数：
+// 发之前预留（一次 chat 最多 2 次 HTTP），发完按实际次数回填；批量按原文字符数计一笔。
+// 账本写 storage.session（窗口也写），service worker 被回收后限额不会从零开始。
+// 没有 tabId 的可信调用（扩展弹窗随手翻译，用户逐次触发）不在此限。
+const pageBudgets = new Map(); // tabId → Promise<state>
+const PAGE_BUDGET_MARK = 'page-budget:';
+
+function pageBudgetFor(slot) {
+  if (slot === null) return null;
+  const hit = pageBudgets.get(slot);
+  if (hit) return hit;
+  const key = PAGE_BUDGET_MARK + slot;
+  const loading = (async () => {
+    const got = await chrome.storage.session.get(key);
+    return createBudgetState(Date.now(), got[key]);
+  })().catch(() => {
+    // 只有成功读取且没有记录时才从零开始；读失败允许下一次请求重读（当下先失败关闭）。
+    if (pageBudgets.get(slot) === loading) pageBudgets.delete(slot);
+    return null;
+  });
+  pageBudgets.set(slot, loading);
+  return loading;
+}
+
+const pageBudgetSavedAt = new Map();
+const pageBudgetWrites = new Map(); // slot → 串行化写队列
+const pageBudgetTimers = new Map();
+function writePageBudgetNow(slot, state) {
+  const now = Date.now();
+  pageBudgetSavedAt.set(slot, now);
+  if (pageBudgetTimers.has(slot)) {
+    clearTimeout(pageBudgetTimers.get(slot));
+    pageBudgetTimers.delete(slot);
+  }
+  const key = PAGE_BUDGET_MARK + slot;
+  const snap = budgetSnapshot(state);
+  const prev = pageBudgetWrites.get(slot) || Promise.resolve();
+  const next = prev.then(() => chrome.storage.session.set({ [key]: snap })).catch(() => {});
+  pageBudgetWrites.set(slot, next);
+}
+function savePageBudget(slot, state, force) {
+  if (slot === null || !state) return;
+  const now = Date.now();
+  const last = pageBudgetSavedAt.get(slot) || 0;
+  if (!force && now - last < 1000) {
+    // 一个批量里不要每发一次就写一次，但补一个尾写：最后一次计数最迟 1s 内落盘，
+    // 不会因为节流期间的 service worker 回收而丢掉这一秒内的用量。
+    if (!pageBudgetTimers.has(slot)) {
+      const timer = setTimeout(() => {
+        pageBudgetTimers.delete(slot);
+        if (pageBudgets.has(slot)) writePageBudgetNow(slot, state);
+      }, 1000 - (now - last));
+      pageBudgetTimers.set(slot, timer);
+    }
+    return;
+  }
+  writePageBudgetNow(slot, state);
+}
+
+async function pageSpendFor(sender) {
+  const slot = subtitleBudgetSlot(sender);
+  if (slot === null) return null;
+  const state = await pageBudgetFor(slot);
+  if (!state) return null;
+  let stopped = false;
+  const persist = (force) => savePageBudget(slot, state, force);
+  return {
+    detail: 'page-budget',
+    message: '本页翻译请求已达本页上限，已暂停自动翻译',
+    limitError() { return budgetLimitError('本页翻译请求已达本页上限，已暂停自动翻译', ''); },
+    blocked() { return stopped; },
+    reserve(requests, chars) {
+      if (stopped) return null;
+      const now = Date.now();
+      const cost = { requests: requests || MAX_HTTP_PER_CHAT, chars: chars || 0 };
+      const entry = budgetReserve(state, now, cost, PAGE_BUDGET);
+      if (!entry) {
+        stopped = true;
+        persist(true);
+        return null;
+      }
+      return { page: entry };
+    },
+    settle(entry, actual) {
+      if (!entry) return;
+      budgetSettle(state, entry.page, actual, Date.now());
+      persist(false);
+    }
+  };
+}
+
 async function handleTranslate(msg, sender) {
+  // 整条消息的统一绝对截止预算（排队 / 批处理 / 重试 / 思考回退 / 严格复核共用）。
+  const deadline = Date.now() + TRANSLATE_LIMITS.deadlineMs;
   await cache.ready;
   const cacheEpoch = cache.epoch ? cache.epoch() : 0;
   const cfg = await getConfig();
@@ -420,6 +578,9 @@ async function handleTranslate(msg, sender) {
   const subtitleRequest = subtitleScene !== '' && typeof msg.cacheScope === 'string' && /^[A-Za-z0-9_:|.\-]{1,200}$/.test(msg.cacheScope);
   // 付费预算按标签页记账，两个平台都要：YouTube 字幕同样经页面可伪造的消息进入，换一个 lang 就是新轨道（QA S1）。
   const subtitleSpend = subtitleRequest ? await subtitleSpendFor(sender) : null;
+  // 普通整页 / 阅读器 / 划词 / 输入框翻译：带 tabId 的请求另走一套与字幕独立的按标签页预算。
+  const pageBudgetApplies = !subtitleRequest && !!sender && !!sender.tab && typeof sender.tab.id === 'number';
+  const pageSpend = pageBudgetApplies ? await pageSpendFor(sender) : null;
   const professionalBase = createProfessionalEngine(cfg, {
     target, style, documentContext: msg.documentContext,
     excludeSources: new Set(glossary.map(one => one.source))
@@ -506,6 +667,21 @@ async function handleTranslate(msg, sender) {
   const groups = new Map();
   let cached = 0;
   let firstError = null;
+  // 失败原因分类：用于决定响应是否带 rateLimited / errorCode:'rate_limited'。
+  // 限流最终失败与非限流失败（含预算耗尽、鉴权、网络、解析失败）分开记，互不伪装。
+  let rateLimitedFailure = false;
+  let nonRateLimitFailure = false;
+  let rateLimitRetryAfterMs = 0;
+  function noteFailure(err) {
+    if (!err) return;
+    if (err.rateLimited === true || Number(err.status) === 429) {
+      rateLimitedFailure = true;
+      const ms = Number(err.retryAfterMs);
+      if (Number.isFinite(ms) && ms > 0) rateLimitRetryAfterMs = Math.max(rateLimitRetryAfterMs, Math.round(ms));
+    } else {
+      nonRateLimitFailure = true;
+    }
+  }
   texts.forEach((text, index) => {
     if (!text.trim()) {
       results[index] = '';
@@ -515,7 +691,9 @@ async function handleTranslate(msg, sender) {
       const source = inspectInline(text, text);
       if (!source.ok) {
         inlineErrors[index] = source.reason;
-        if (!firstError) firstError = new ApiError('行内格式输入不完整，已保留原文', 0, source.reason);
+        const inputErr = new ApiError('行内格式输入不完整，已保留原文', 0, source.reason);
+        noteFailure(inputErr);
+        if (!firstError) firstError = inputErr;
         return;
       }
     }
@@ -565,7 +743,8 @@ async function handleTranslate(msg, sender) {
         usageStats.languageMismatch();
       } else if (fixed !== hit) {
         // 换行被改写后译文偏移变了，旧对齐不能再用（下次悬停降级）
-        if (cache.epoch() === cacheEpoch) cache.set(keyOf(text), fixed);
+        // 隐私保护开启时不把任何译文写进磁盘层（cache.js 的 { noDisk:true } 约定）。
+        if (cache.epoch() === cacheEpoch) cache.set(keyOf(text), fixed, cfg.privacyEnabled === true ? { noDisk: true } : undefined);
         alignCache.delete(keyOf(text));
         hit = fixed;
         hitAlign = null;
@@ -594,7 +773,10 @@ async function handleTranslate(msg, sender) {
       inlineErrors[index] = inlineError || null;
       outputErrors[index] = outputError || null;
     });
-    if (value === null && !firstError) firstError = err || new ApiError('翻译失败', 0, '');
+    if (value === null) {
+      noteFailure(err || firstError);
+      if (!firstError) firstError = err || new ApiError('翻译失败', 0, '');
+    }
   }
 
   // 同一原文已经有请求在翻（内容脚本等了 190s 超时后重发、几个框架同时翻同一段）：
@@ -616,6 +798,13 @@ async function handleTranslate(msg, sender) {
   const budgetUnavailable = subtitleRequest && !subtitleSpend && todo.length > 0;
   if (budgetUnavailable) {
     const err = new ApiError('暂时无法读取字幕翻译额度，请稍后重试。', 0, '');
+    todo.forEach((text) => fill(text, null, err));
+    todo = [];
+  }
+  // 普通整页 / 阅读器预算账本暂不可用时：缓存命中与在途结果仍可复用，但不发新的付费请求。
+  const pageBudgetUnavailable = pageBudgetApplies && !pageSpend && todo.length > 0;
+  if (pageBudgetUnavailable) {
+    const err = budgetLimitError('暂时无法读取本页翻译额度，请稍后重试。', '');
     todo.forEach((text) => fill(text, null, err));
     todo = [];
   }
@@ -689,7 +878,7 @@ async function handleTranslate(msg, sender) {
     let reviewCandidate = translation;
     let masked = null;
     if (cfg.privacyEnabled === true) {
-      masked = maskTexts([source, translation], optionsFromConfig(cfg));
+      masked = maskTexts([source, translation], { ...optionsFromConfig(cfg), inlineMarkers: inlineProtocol });
       if (masked.rows.some(row => !row.ok)) throw new Error('review-privacy-mask-failed');
       reviewSource = masked.rows[0].masked;
       reviewCandidate = masked.rows[1].masked;
@@ -704,11 +893,12 @@ async function handleTranslate(msg, sender) {
       // 复核也是付费请求：同样先占额度（maxHttpAttempts: 1，所以预留 1 次）。
       if (spend) {
         reserved = spend.reserve(1, reviewSource.length + reviewCandidate.length);
-        if (!reserved) throw new ApiError('字幕翻译请求已达本页上限，已暂停自动翻译', 0, 'subtitle-budget');
+        if (!reserved) throw spend.limitError();
       }
       const raw = await chat({
         ...authGuard(cfg), ...active, temperature: 0, timeoutMs: Number(cfg.timeoutMs) || 60000,
         thinkingMode: cfg.thinkingMode, thinkingExtra: cfg.thinkingExtra, maxHttpAttempts: 1,
+        deadline,
         maxTokens: Math.min(8000, 512 + reviewSource.length * 2), meta,
         messages: [
           { role: 'system', content: systemPrompt(target, style, hits, cfg.customPrompt, !!masked, false, hasKeepMarks([reviewSource]), professional.prompt([reviewSource], hits), reviewOptions) +
@@ -737,13 +927,15 @@ async function handleTranslate(msg, sender) {
   // 字幕预算在 translateBatchWithRetry 里按每次实际发送预留/回填；这里不再按批预扣一次。
   // 超限时整批按失败落地（结果 null），并给内容脚本一个可识别的 errorCode，
   // 让它停掉自动翻译、不再每轮重试。预算不随伪造身份重置，只在时间窗口过去后恢复。
+  // 普通整页请求走独立的 pageSpend；两条路径二选一，互不挪用对方额度。
+  const spend = subtitleSpend || pageSpend;
   const runs = batches.map((payload) =>
     (async () => {
       await acquire();
       try {
         // 发出去的是脱敏后的文本；映射只在本地
         const wire = privacyRows ? payload.map((text) => privacyRows.get(text).masked) : payload;
-        const out = await translateBatchWithRetry(wire, target, cfg, style, glossary, !!privacyRows, wantAlign, professional, inlineProtocol, policy, subtitleSpend);
+        const out = await translateBatchWithRetry(wire, target, cfg, style, glossary, !!privacyRows, wantAlign, professional, inlineProtocol, policy, spend, deadline);
         if (!out || !out.texts) throw new ApiError('模型返回无法解析', 0, '');
         for (let k = 0; k < payload.length; k += 1) {
           const text = payload[k];
@@ -751,7 +943,7 @@ async function handleTranslate(msg, sender) {
           let parts = (out.aligns && out.aligns[k]) || null;
           if (value === null) {
             // 拆批时一半失败：这一条按失败处理，另一半已经成功的照常写缓存
-            settle(text, null, new ApiError('其中一部分译文失败，稍后重试', 0, ''));
+            settle(text, null, (out.errors && out.errors[k]) || new ApiError('其中一部分译文失败，稍后重试', 0, ''));
             continue;
           }
           if (privacyRows) {
@@ -807,7 +999,7 @@ async function handleTranslate(msg, sender) {
             validation = professional.validate(text, value);
             const reviewed = await reviewHighRisk({
               engine: professional, source: text, translation: value, report: validation, budget: reviewBudget,
-              review: (sourceText, candidateText, report) => requestReview(sourceText, candidateText, report, subtitleSpend),
+              review: (sourceText, candidateText, report) => requestReview(sourceText, candidateText, report, spend),
               accept: candidate => {
                 if (inlineProtocol) {
                   const checked = inspectInline(text, candidate);
@@ -832,7 +1024,8 @@ async function handleTranslate(msg, sender) {
             // inline 格式缺失（全部 <fN> 被安全省略）时显示译文但不写缓存；
             // 部分格式缺失会更早按 invalid-inline 失败，绝不会到这里。
             if (!noCache && cache.epoch() === cacheEpoch && !(inlineState && inlineState.formatMissing)) {
-              cache.set(keyOf(text), value);
+              // 隐私保护期间不把译文写进磁盘层（与 cache.js 约定的 { noDisk:true }）。
+              cache.set(keyOf(text), value, (cfg.privacyEnabled === true || !!privacyRows) ? { noDisk: true } : undefined);
               if (wantAlign) rememberAlign(keyOf(text), parts);
             }
           } else {
@@ -843,6 +1036,7 @@ async function handleTranslate(msg, sender) {
           settle(text, result, null, parts, validation);
         }
       } catch (err) {
+        noteFailure(err);
         if (!firstError) firstError = err;
       } finally {
         release();
@@ -858,8 +1052,23 @@ async function handleTranslate(msg, sender) {
 
   // 预算是否用完：由预支器自己记（一次请求里可能有多批、也可能在复核时才撞到上限）。
   const budgetBlocked = !!(subtitleSpend && subtitleSpend.blocked());
-  const budgetErrorCode = budgetBlocked ? 'subtitle_budget' : budgetUnavailable ? 'subtitle_budget_unavailable' : '';
-  const errorCode = authErrorCode(firstError) || budgetErrorCode;
+  const pageBudgetBlocked = !!(pageSpend && pageSpend.blocked());
+  const budgetErrorCode = budgetBlocked
+    ? 'subtitle_budget'
+    : budgetUnavailable
+      ? 'subtitle_budget_unavailable'
+      : (pageBudgetBlocked || pageBudgetUnavailable)
+        ? 'budget_exhausted'
+        : '';
+  // 响应里的限流字段：至少有一个请求在重试耗尽 / 截止后仍因 429 失败。
+  const rateLimited = rateLimitedFailure;
+  const retryAfterMs = rateLimited
+    ? Math.max(1000, Math.min(rateLimitRetryAfterMs || 1000, Math.max(1000, Number(RETRY_POLICY.retryAfterCapMs) || 30000)))
+    : 0;
+  // 错误码优先级：鉴权暂停 > 预算（沿用原有字幕预算优先） > 仅限流失败时的 rate_limited。
+  const errorCode = authErrorCode(firstError) || budgetErrorCode ||
+    (rateLimited && !nonRateLimitFailure ? 'rate_limited' : '');
+  const reliabilityFields = rateLimited ? { rateLimited: true, retryAfterMs } : {};
 
   const failed = results.filter((r) => r === null).length;
   // 只报告上下文模式 / 字符数 / 条数，绝不回传上下文正文、页面标题或正文。
@@ -871,12 +1080,13 @@ async function handleTranslate(msg, sender) {
         : { mode: 'ai', omitted: 'no-context', chars: 0, items: { title: 0, headings: 0, abbreviations: 0, adjacent: 0 } })
       : { mode: 'off', omitted: '', chars: 0, items: { title: 0, headings: 0, abbreviations: 0, adjacent: 0 } };
   if (results.length && failed === results.length) {
-    return { ok: false, error: describeError(firstError), credentialRevision: cfg.credentialRevision, errorCode, results, alignments, validations, inlineErrors, outputErrors, context: contextReport };
+    return { ok: false, error: describeError(firstError), credentialRevision: cfg.credentialRevision, errorCode, ...reliabilityFields, results, alignments, validations, inlineErrors, outputErrors, context: contextReport };
   }
 
   return {
     ok: true,
     credentialRevision: cfg.credentialRevision, errorCode,
+    ...reliabilityFields,
     results,
     alignments,
     validations,
@@ -1350,8 +1560,15 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   subtitleBudgets.delete(tabId);
   subtitleBudgetSavedAt.delete(tabId);
   subtitleBudgetWrites.delete(tabId);
+  pageBudgets.delete(tabId);
+  pageBudgetSavedAt.delete(tabId);
+  pageBudgetWrites.delete(tabId);
+  if (pageBudgetTimers.has(tabId)) {
+    clearTimeout(pageBudgetTimers.get(tabId));
+    pageBudgetTimers.delete(tabId);
+  }
   try {
-    chrome.storage.session.remove(['resume:' + tabId, SUBTITLE_BUDGET_MARK + tabId]).catch(() => {});
+    chrome.storage.session.remove(['resume:' + tabId, SUBTITLE_BUDGET_MARK + tabId, PAGE_BUDGET_MARK + tabId]).catch(() => {});
   } catch (err) {
     /* 忽略 */
   }

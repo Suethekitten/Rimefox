@@ -725,6 +725,8 @@
   document.addEventListener(
     'mousemove',
     function (event) {
+      // 页面翻译未开启或悬停对照关闭时直接早退：不做 composedPath / rAF / 命中测试。
+      if (!enabled()) return;
       // 开放 Shadow DOM 里的事件会 retarget 到宿主；composedPath()[0] 才是评论正文节点。
       var target = event.target;
       try {
@@ -740,17 +742,22 @@
   document.addEventListener(
     'mouseout',
     function (event) {
+      if (!enabled()) return;
       if (!event.relatedTarget) clear();
     },
     true
   );
   DT.onConfig(function () {
+    if (moveRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+    moveArgs = null;
     clear();
   });
 
   window.addEventListener(
     'scroll',
     function (event) {
+      if (!enabled()) return;
       if (insideTip(event.target)) return;
       clear();
     },
@@ -759,6 +766,7 @@
   document.addEventListener(
     'mousedown',
     function (event) {
+      if (!enabled()) return;
       if (tip && tipRich && !tip.hidden && insideTip(event.target)) return;
       clear();
     },
@@ -767,6 +775,7 @@
   document.addEventListener(
     'keydown',
     function (event) {
+      if (!enabled()) return;
       if (event.key === 'Escape') {
         clear();
         return;
