@@ -192,9 +192,7 @@ try {
   {
     const page = await openOptions();
     if (!await until(() => ready(page.session))) throw new Error('Options not ready');
-    if (UI_LANG) {
-      await evaluate(page.session, 'return import("/lib/config.js").then((m) => m.saveConfig({uiLang:' + JSON.stringify(UI_LANG) + '})).then(() => true)');
-    }
+    if (UI_LANG) await setSelect(page.session, 'uiLang', UI_LANG);
     await setText(page.session, 'baseUrl', ORIGIN + '/v1');
     await setText(page.session, 'apiKey', 'mock-options-save');
     await setText(page.session, 'model', 'fake');

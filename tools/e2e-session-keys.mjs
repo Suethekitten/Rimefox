@@ -109,7 +109,7 @@ function optionsReady(session) {
 function uiContains(session, id, source) {
   return evaluate(session, 'return import("/lib/i18n.js").then(m=>document.getElementById(' + JSON.stringify(id) + ')?.textContent.includes(m.t(' + JSON.stringify(source) + ')))');
 }
-async function start() {
+async function start(firstRun = false) {
   fs.mkdirSync(profile, { recursive: true });
   fs.rmSync(path.join(profile, 'DevToolsActivePort'), { force: true });
   browser = spawn(BROWSER, ['--headless=new', '--no-sandbox', '--enable-unsafe-extension-debugging', '--disable-background-networking', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--remote-debugging-port=0', '--remote-allow-origins=*', '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: 'ignore' });
@@ -141,10 +141,11 @@ async function start() {
   const debug = await evaluate(options, 'return chrome.runtime.sendMessage({type:"config:trustedGet"}).then(v=>({ok:v.ok,error:v.error}))');
   if (!debug.ok) throw new Error('Config initialization: ' + debug.error);
   if (UI_LANG) {
-    await evaluate(options, 'return import("/lib/config.js").then(m=>m.saveConfig({uiLang:' + JSON.stringify(UI_LANG) + '}))');
-    if (!await until(() => evaluate(options, 'return document.documentElement.lang === ' + JSON.stringify(UI_LANG === 'en' ? 'en' : 'zh-CN')))) throw new Error('UI language did not apply');
+    // 首次随密钥表单一起保存语言，重启后只验证，不重新写入配置。
+    if (firstRun) await evaluate(options, 'const e=document.getElementById("uiLang"); e.value=' + JSON.stringify(UI_LANG) + '; e.dispatchEvent(new Event("change",{bubbles:true})); return true;');
+    const lang = await evaluate(options, 'return document.documentElement.lang');
+    if (lang !== (UI_LANG === 'en' ? 'en' : 'zh-CN')) throw new Error('Expected UI language ' + UI_LANG + ', got ' + lang);
   }
-  await sleep(300);
 }
 async function close() {
   const done = new Promise((resolve) => browser.once('exit', resolve));
@@ -176,7 +177,7 @@ async function translation(text) {
 }
 
 try {
-  await start();
+  await start(true);
   if (process.argv.includes('--reload-only')) {
     await keyForm('mock-reload');
   } else {
