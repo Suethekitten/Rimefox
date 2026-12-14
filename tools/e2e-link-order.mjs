@@ -19,7 +19,7 @@ const output = option('--out') ? path.resolve(option('--out')) : path.join(work,
 fs.mkdirSync(output, { recursive: true });
 const requests = [];
 let replies = {};
-const report = { extensionPath: EXTENSION, extensionId: '', browser: '', fixtures: 'test/fixtures/link-order', checks: [], scenarios: [], direct: null, exceptions: [] };
+const report = { extensionPath: EXTENSION, extensionId: '', browser: '', fixtures: 'test/fixtures/link-order', checks: [], scenarios: [], exceptions: [] };
 const check = (name, ok, detail = '') => report.checks.push({ name, ok: !!ok, detail });
 const compact = (text) => String(text).replace(/\s+/g, '');
 const visible = (text) => String(text).replace(/<\/?[fk]\d+>/g, '');
@@ -330,12 +330,7 @@ try {
     console.log(scenario.name + ': ' + report.checks.filter((item) => item.name.startsWith(scenario.name + ':') && !item.ok).length + ' failing checks');
     await send('Target.closeTarget', { targetId });
   }
-  const directTab = await send('Target.createTarget', { url: 'chrome-extension://' + extId + '/selftest/index.html' });
-  const directSession = await attach(directTab.targetId);
-  await until(() => evaluate(directSession, 'document.readyState === "complete" && typeof window.runLinkOrderChecks === "function" && /pass|fail/.test(document.getElementById("summary").className)'), 'direct renderer suite');
-  report.direct = await evaluate(directSession, 'window.runLinkOrderChecks()');
-  for (const item of report.direct.checks) check('direct:' + item.name, item.ok, item.detail);
-  await send('Target.closeTarget', { targetId: directTab.targetId });
+  // 直接渲染用例由 selftest/test.js 统一执行，这里只跑真实页面交互。
   check('no-browser-exceptions', report.exceptions.length === 0, report.exceptions);
 } catch (err) {
   check('runner-completed', false, err.stack || err.message);

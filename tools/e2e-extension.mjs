@@ -1156,10 +1156,13 @@ async function articleChecks() {
   );
 
   console.log('\n[缓存落盘]');
-  await sleep(3200); // LIMITS.flushMs = 2500
-  const keys = await swEval('return { s: Object.keys(await chrome.storage.session.get(null)), l: Object.keys(await chrome.storage.local.get(null)) };');
-  check('session 区是分段格式', keys.s.includes('dt.cache.v1.s.index') && keys.s.some((k) => /^dt\.cache\.v1\.s\.\d+$/.test(k)) && !keys.s.includes('dt.cache.v1'), keys.s.filter((k) => k.startsWith('dt.cache')).join(','));
-  check('local 区是分段格式', keys.l.includes('dt.cache.v1.l.index') && !keys.l.includes('dt.cache.v1'), keys.l.filter((k) => k.startsWith('dt.cache')).join(','));
+  const keys = await until(async () => {
+    const state = await swEval('return { s: Object.keys(await chrome.storage.session.get(null)), l: Object.keys(await chrome.storage.local.get(null)) };');
+    return state.s.includes('dt.cache.v1.s.index') && state.l.includes('dt.cache.v1.l.index') && state;
+  }, 12000);
+  if (!keys) throw new Error('等待 session / local 缓存自动落盘超时');
+  check('session 区是分段格式', keys.s.some((k) => /^dt\.cache\.v1\.s\.\d+$/.test(k)) && !keys.s.includes('dt.cache.v1'), keys.s.filter((k) => k.startsWith('dt.cache')).join(','));
+  check('local 区是分段格式', !keys.l.includes('dt.cache.v1'), keys.l.filter((k) => k.startsWith('dt.cache')).join(','));
 
   console.log('\n[配置广播]');
   const b = await openTab(ORIGIN + '/page.html?b');
@@ -3286,8 +3289,8 @@ async function selftestChecks() {
     s,
     "Array.from(document.querySelectorAll('#list li')).filter((li) => li.querySelector('.no')).map((li) => li.textContent.replace(/\\s+/g, ' ').slice(0, 180))"
   );
-  check('自检页全部通过', !!summary && summary.indexOf('全部通过') >= 0, summary || '没等到结果');
-  check('自检页没有失败项', Array.isArray(failed) && failed.length === 0, (failed || []).slice(0, 5).join(' | '));
+  check('自检页全部通过', !!summary && summary.includes('全部通过') && Array.isArray(failed) && !failed.length,
+    failed?.length ? failed.slice(0, 5).join(' | ') : summary || '没等到结果');
   try {
     await send('Target.closeTarget', { targetId });
   } catch (err) {

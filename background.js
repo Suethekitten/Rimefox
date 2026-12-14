@@ -645,22 +645,13 @@ async function handleTranslate(msg, sender) {
     prompt: promptFingerprint(cfg.customPrompt) + (inlineProtocol ? ':inline-' + INLINE_VERSION : ''),
     // 内置语言 / 普通风格不追加这两段：旧普通缓存键逐字不变。
     lang: customLanguageFingerprint(languageInfo),
-    styleVersion: styleFingerprint(style, intensity)
+    styleVersion: styleFingerprint(style, intensity),
+    // 同一批共用实际发送的上下文，摘要只算一次。
+    ai: aiContextEnabled ? 'ai-v1:on:' + (aiContextData ? aiContextFingerprintData(aiContextData) : 'none') : ''
   };
   const hitPrint = createHitFingerprint(glossary);
   const keys = new Map();
-  const keyOf = (text) => {
-    if (!keys.has(text)) {
-      // AI 精翻按本批实际发送的上下文算身份：上下文变化会换键；同一段落在不同批次里
-      // 可能因为上下文不同而得到不同键，这是为了避免「同一个键、不同提示词」。
-      const ai = aiContextEnabled
-        ? 'ai-v1:on:' + (aiContextData ? aiContextFingerprintData(aiContextData) : 'none')
-        : '';
-      // Profile hooks own terminology, context and quality identity. General preserves old keys.
-      keys.set(text, cache.makeKey({ ...scope, ai, glossary: hitPrint(inlineProtocol ? inlineVisible(text) : text), professional: professional.fingerprint(text) }, text));
-    }
-    return keys.get(text);
-  };
+
 
   // 同一批里重复的文本（页面上一排相同的按钮、"Reply"、"Share"）只翻一次、只付一次钱：
   // groups 记 原文 → 它出现的所有位置，只把 groups 的键送去翻，回来按位置回填
@@ -687,72 +678,52 @@ async function handleTranslate(msg, sender) {
       results[index] = '';
       return;
     }
-    if (inlineProtocol) {
-      const source = inspectInline(text, text);
-      if (!source.ok) {
-        inlineErrors[index] = source.reason;
-        const inputErr = new ApiError('行内格式输入不完整，已保留原文', 0, source.reason);
-        noteFailure(inputErr);
-        if (!firstError) firstError = inputErr;
-        return;
-      }
-    }
     if (groups.has(text)) {
       groups.get(text).push(index);
       return;
     }
-    let hit = noCache ? undefined : cache.get(keyOf(text));
-    let hitAlign = alignCache.get(keyOf(text)) || null;
-    if (inlineProtocol && typeof hit === 'string') {
-      const checked = inspectInline(text, hit);
-      if (!checked.ok || checked.formatMissing) {
-        cache.remove(keyOf(text));
-        alignCache.delete(keyOf(text));
-        hit = undefined;
-        hitAlign = null;
-      }
+    const source = inlineProtocol ? inspectInline(text, text) : null;
+    if (source && !source.ok) {
+      inlineErrors[index] = source.reason;
+      const inputErr = new ApiError('行内格式输入不完整，已保留原文', 0, source.reason);
+      noteFailure(inputErr);
+      if (!firstError) firstError = inputErr;
+      return;
     }
-    // 旧版本存进去的译文可能带着多转义的字面 \n（Pixiv 中译英）：读出来同样规范化，改了就顺手写回；
-    // 残留 JSON 包装的旧译文当作没命中，重新翻（不整体清缓存）
+    if (!keys.has(text)) {
+      keys.set(text, cache.makeKey({
+        ...scope, glossary: hitPrint(source ? source.text : text), professional: professional.fingerprint(text)
+      }, text));
+    }
+    const key = keys.get(text);
+    let hit = noCache ? undefined : cache.get(key);
+    let hitAlign = null;
     if (typeof hit === 'string') {
+      // 先规范换行，再校验最终要显示的译文。坏缓存和对应的句级对齐一起失效。
       const fixed = normalizeTranslationBreaks(text, hit);
-      const cacheSource = inlineProtocol ? inlineStripped(text) : text;
-      const cacheOutput = inlineProtocol
-        ? (() => { const checked = inspectInline(text, fixed); return checked.ok ? checked.stripped : fixed; })()
-        : fixed;
-      if (leaksWrapper(text, fixed)) {
-        cache.remove(keyOf(text));
-        alignCache.delete(keyOf(text));
+      const checked = inlineProtocol ? inspectInline(text, fixed) : null;
+      const cacheSource = source ? source.stripped : text;
+      const cacheOutput = checked ? checked.stripped : fixed;
+      const invalid = (checked && (!checked.ok || checked.formatMissing)) || leaksWrapper(text, fixed)
+        || (isSubstantialSource(cacheSource) && (!fixed.trim() || isRunaway(cacheSource, cacheOutput)));
+      if (invalid || looksUntranslatedForTarget(cacheSource, cacheOutput, languageInfo.code || target)) {
+        if (!invalid) usageStats.languageMismatch();
+        cache.remove(key);
+        alignCache.delete(key);
         hit = undefined;
-        hitAlign = null;
-      } else if ((!fixed.trim() && isSubstantialSource(cacheSource)) || (isSubstantialSource(cacheSource) && isRunaway(cacheSource, cacheOutput))) {
-        // 旧版本 / 旧在途请求可能把空回包或失控长文写进缓存；读取时同样失效，
-        // 否则用户点「重新翻译」仍会拿到同一条坏译文。
-        cache.remove(keyOf(text));
-        alignCache.delete(keyOf(text));
-        hit = undefined;
-        hitAlign = null;
-      } else if (looksUntranslatedForTarget(cacheSource, cacheOutput, languageInfo.code || target)) {
-        // 目标语言是英文（或其它拉丁字母语系），缓存里却是整段中文：0.9.5 之前 align 提示词
-        // 的中文示例把模型带偏后留下的坏结果。只失效这一条，不清整层、不动其它正常缓存，
-        // 下次照常请求；对齐旁路一起丢掉，避免继续拿错译文做句级对应。
-        cache.remove(keyOf(text));
-        alignCache.delete(keyOf(text));
-        hit = undefined;
-        hitAlign = null;
-        usageStats.languageMismatch();
       } else if (fixed !== hit) {
         // 换行被改写后译文偏移变了，旧对齐不能再用（下次悬停降级）
         // 隐私保护开启时不把任何译文写进磁盘层（cache.js 的 { noDisk:true } 约定）。
-        if (cache.epoch() === cacheEpoch) cache.set(keyOf(text), fixed, cfg.privacyEnabled === true ? { noDisk: true } : undefined);
-        alignCache.delete(keyOf(text));
+        if (cache.epoch() === cacheEpoch) cache.set(key, fixed, cfg.privacyEnabled === true ? { noDisk: true } : undefined);
+        alignCache.delete(key);
         hit = fixed;
-        hitAlign = null;
+      } else if (!inlineProtocol) {
+        hitAlign = alignCache.get(key) || null;
       }
     }
     if (hit !== undefined) {
       results[index] = hit;
-      alignments[index] = inlineProtocol ? null : hitAlign;
+      alignments[index] = hitAlign;
       // String cache compatibility: deterministic reports can always be recomputed locally.
       validations[index] = professional.validate(text, hit);
       cached += 1;
@@ -784,7 +755,7 @@ async function handleTranslate(msg, sender) {
   // 以前重发的那次缓存没命中，同一段文字要付两次钱
   const waits = [];
   todo = todo.filter((text) => {
-    const running = inflight.get(keyOf(text));
+    const running = inflight.get(keys.get(text));
     if (!running) return true;
     waits.push(
       running.then((done) => {
@@ -835,7 +806,7 @@ async function handleTranslate(msg, sender) {
   // 要真正发出去的这些登记成「在途」，结果定下来（成功、空、失败）就交给等着它的请求
   const settles = new Map();
   todo.forEach((text) => {
-    const key = keyOf(text);
+    const key = keys.get(text);
     let resolve;
     const running = new Promise((r) => {
       resolve = r;
@@ -1025,8 +996,8 @@ async function handleTranslate(msg, sender) {
             // 部分格式缺失会更早按 invalid-inline 失败，绝不会到这里。
             if (!noCache && cache.epoch() === cacheEpoch && !(inlineState && inlineState.formatMissing)) {
               // 隐私保护期间不把译文写进磁盘层（与 cache.js 约定的 { noDisk:true }）。
-              cache.set(keyOf(text), value, (cfg.privacyEnabled === true || !!privacyRows) ? { noDisk: true } : undefined);
-              if (wantAlign) rememberAlign(keyOf(text), parts);
+              cache.set(keys.get(text), value, (cfg.privacyEnabled === true || !!privacyRows) ? { noDisk: true } : undefined);
+              if (wantAlign) rememberAlign(keys.get(text), parts);
             }
           } else {
             parts = null;

@@ -188,9 +188,9 @@ t('占位符被加空格 / 改大小写 / 全角下划线仍可还原', () => {
 
 t('占位符缺失 → 判失败，不输出半截译文', () => {
   const { row, values } = maskOne('邮箱 a@b.com');
-  const back = restoreText('邮箱（已省略）', row.tokens, values);
-  assert.equal(back.ok, false);
-  assert.equal(back.reason, 'missing_placeholder');
+  for (const text of ['', '邮箱（已省略）', '邮箱 [电子邮件]']) {
+    assert.deepEqual(restoreText(text, row.tokens, values), { ok: false, reason: 'missing_placeholder' });
+  }
 });
 
 t('出现映射表外的占位符 → 判失败', () => {
@@ -198,12 +198,6 @@ t('出现映射表外的占位符 → 判失败', () => {
   const back = restoreText('__PII_EMAIL_ADDRESS_9__', row.tokens, values);
   assert.equal(back.ok, false);
   assert.equal(back.reason, 'unknown_placeholder');
-});
-
-t('占位符被翻译成自然语言 → 判失败（不会把原文当译文）', () => {
-  const { row, values } = maskOne('邮箱 a@b.com');
-  const back = restoreText('邮箱 [电子邮件]', row.tokens, values);
-  assert.equal(back.ok, false);
 });
 
 t('无占位符的普通文本不受影响', () => {
