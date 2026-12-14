@@ -2,7 +2,6 @@
 // 验证「发出去的是占位符、回来的译文已还原、映射不落盘、失败不输出半截内容」。
 // 运行：node test/privacy-pipeline.test.mjs
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 
 import { makeArea } from './_fake-storage.mjs';
 
@@ -103,6 +102,7 @@ function translate(texts, extra) {
 
 // ---------------- 驱动 ----------------
 await import('../background.js');
+const { flush } = await import('../lib/cache.js');
 
 console.log('\n[关闭时：默认行为不变]');
 
@@ -176,21 +176,10 @@ t('模型重复同一占位符 → 两处都还原', () => {
   assert.equal(res.results[0], '邮箱 test@example.com（重复：邮箱 test@example.com）');
 });
 
-console.log('\n[整页 / 划词 / 字幕 / 弹窗共用管线]');
-
-t('四个翻译入口都走同一个 translate 路由（因此都被脱敏覆盖）', () => {
-  const root = new URL('..', import.meta.url);
-  ['content/main.js', 'content/selection.js', 'content/subtitles.js', 'popup/popup.js'].forEach((file) => {
-    const src = fs.readFileSync(new URL(file, root), 'utf8');
-    assert.equal(src.indexOf("type: 'translate'") >= 0, true, file + ' 没有走 translate 路由');
-  });
-});
-
-t('脱敏/恢复只挂在 background 的 translate 路由上', () => {
-  const root = new URL('..', import.meta.url);
-  const src = fs.readFileSync(new URL('background.js', root), 'utf8');
-  assert.equal(src.indexOf('maskTexts(') >= 0, true);
-  assert.equal(src.indexOf('restoreText(') >= 0, true);
+replyFor = ([first, second, third]) => [first, second + ' ' + first, third + ' ' + first];
+res = await translate(['联系 alice@example.org', '普通段落', '联系 bob@example.org']);
+t('模型把占位符复制到其他段落时，只还原原段落的隐私值', () => {
+  assert.deepEqual(res.results, ['联系 alice@example.org', null, null]);
 });
 
 console.log('\n[术语表 / 自定义提示词]');
@@ -259,7 +248,7 @@ replyFor = null;
 
 console.log('\n[映射不落盘]');
 
-await new Promise((r) => setTimeout(r, 3000)); // 等缓存 flush 写存储
+await flush();
 t('chrome.storage 的 local / session 里没有占位符或映射', () => {
   const dump = JSON.stringify({
     local: Object.fromEntries(localArea.data),

@@ -108,6 +108,7 @@ await localArea.set({
 });
 
 await import('../background.js');
+const { flush } = await import('../lib/cache.js');
 
 function send(msg) {
   return new Promise((resolve) => {
@@ -140,7 +141,7 @@ await t('旧缓存里的字面 \\n：命中时就修好，不发请求，并把�
   assert.equal(calls.length, 0, '旧缓存可以修好，不该重翻');
   assert.equal(res.cached, 1);
   assert.equal(res.results[0], '"What are you doing?" she asked.\n"I\'m waiting for someone."');
-  await new Promise((r) => setTimeout(r, 2700)); // 等缓存延迟落盘（LIMITS.flushMs = 2500）
+  await flush();
   // 缓存现在分段存：dt.cache.v1.s.index 是段号清单，dt.cache.v1.s.<段号> 是 [键, 译文] 列表
   const index = (await sessionArea.get('dt.cache.v1.s.index'))['dt.cache.v1.s.index'] || [];
   const parts = await sessionArea.get(index.map((id) => 'dt.cache.v1.s.' + id));
@@ -410,8 +411,7 @@ await t('noCache：输入框翻译不读也不写缓存', async () => {
   assert.equal(calls.length, 1, '不读缓存：第二次照常请求');
   assert.equal(second.cached, 0);
 
-  // 不写缓存：等落盘（LIMITS.flushMs = 2500）后，存储里不该有这条草稿
-  await new Promise((r) => setTimeout(r, 2700));
+  await flush();
   const index = (await sessionArea.get('dt.cache.v1.s.index'))['dt.cache.v1.s.index'] || [];
   const parts = await sessionArea.get(index.map((id) => 'dt.cache.v1.s.' + id));
   const stored = Object.values(parts).flat();

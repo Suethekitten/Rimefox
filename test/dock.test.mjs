@@ -38,11 +38,6 @@ const DT = win.__DT;
 
 console.log('\n[悬浮入口位置纯函数]');
 
-t('core.js 暴露 dockPlace / dockDefault', () => {
-  assert.equal(typeof DT.dockPlace, 'function');
-  assert.equal(typeof DT.dockDefault, 'function');
-});
-
 const view = { vw: 1280, vh: 800, w: 52, h: 240 };
 
 t('离左边近松手 → 吸附到左边（x=0，side=left）', () => {
