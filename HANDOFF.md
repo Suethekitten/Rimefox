@@ -894,7 +894,15 @@ copy(JSON.stringify(__DT.inspectTextStyle('异常中文', 20), null, 2))
 
 ---
 
-## 14. 本版技术记录（0.19.1）
+## 14. 本版技术记录（0.19.2）
+
+- **隐私与诊断**。严格复核补传 `inlineMarkers: inlineProtocol`，行内格式切开的邮箱 / 卡号在复核请求前也脱敏；`cache.set` 支持 `{ noDisk: true }`，隐私保护开启时的译文只进内存 / 会话缓存。新增 `lib/stable-hash.js`，AI 精翻与专业上下文的缓存身份改为带版本前缀的摘要，不把标题 / 相邻正文 / 缩写原文放进缓存键。`DT.diagnose` 默认输出 `redacted: true`，URL 只留 origin + pathname，去掉 `text/directText` 预览；设置页复制前再用 `lib/diagnostics.js` 兜底脱敏。仅在页面控制台显式 `DT.diagnose(limit, { raw: true })` 才返回旧版完整字段。隐私说明与英文隐私文档同步。
+- **限流、超时与费用边界**。新增 `lib/retry.js`：解析秒数与 HTTP-date 形式的 `Retry-After`，指数退避加抖动，等待上限 30s；`chat` 使用 180s 绝对 deadline 并限制每次 fetch 的 AbortController 总时长，到点后不可重试；`background.js` 让同一 translate 消息的排队 / 重试 / 思考回退 / 复核共用该 deadline。普通页面 / 阅读器新增独立于字幕的按 tab 请求 / 字符滑窗预算，持久化 `storage.session`，账本读失败时失败关闭；响应新增 `rateLimited` / `retryAfterMs` 与 `rate_limited` / `budget_exhausted` errorCode，内容与字幕对其封存失败单元，不再自动多轮重试；EPUB / PDF 客户端补 190s 超时与限流后冷却。QA 假接口覆盖 429、deadline、预算与阅读器超时；真实服务商 429 与预算耗尽未真人触发。
+- **启停与配置读取**。`content/main.js` 只在首次启用时挂全文档观察器、补扫监听与 URL 轮询，`stopScanning()` 随禁用 / 还原全部停掉并清除计时器；看门狗改为只在运行时存在的 200s 单次计时器。字幕 200ms tick 随字幕开关启停，`DT.onConfig` 晚到也能同步；悬停监听在未启用时直接早退。`credentialVault.read()` 无待提交候选时只开 readonly 事务，有 pending 时才进 readwrite promote；`configStore.get()` 加本地内容探针 + 共享代数缓存，保存 / 暂停 / 恢复 / 存储事件会失效。配置与 Key 的并发语义不变。
+- **英文界面与弹窗**。补齐设置页 / 弹窗 / 欢迎页漏翻和错误详情的英文正则，自动扫描三个扩展页的静态文案；英文目标语言与趣味风格选择框改为单列，状态标题放不下计数胶囊时自动换行，顶栏副标题与悬停磁贴使用短英文。弹窗忙碌按钮改为「停止并还原原文 / Stop & restore original」并断言不被截断。输入地址或 Key 时只作废旧模型列表并清提示，不发请求；自动获取失败不显示错误，手动点「获取模型列表」/「测试连接」才显示失败原因。相关提示文案同步。
+- **验证与验收**。Node 全量检查、`check-selftest.mjs`（两种动画偏好）、真实 Chrome 假接口 E2E（含弹窗真实点击、429 失败可见且不自动重试、隐私不落盘、英文布局、鉴权暂停后手动获取模型）全过；`e2e-reader.mjs`、`e2e-pdf-reader.mjs` 全过。真实 Edge 手工验收：Yahoo Japan 长文滚动补翻 / 还原重开 / 悬停对照、错误 Key 仅测试连接后报错、修正 Key 保存后免刷新恢复、隐私保护随手翻译假邮箱还原、YouTube 与 B 站双语字幕、关闭扩展字幕后原生字幕恢复、页面诊断 JSON 脱敏。真实 429、严格复核 PII、超时 / 预算故障注入仍只有假接口 / 单测证据。
+
+### 0.19.1 记录
 
 - **划词合成事件守卫（审计 P1-1）**。`content/selection.js` 的全部用户手势入口统一加 `isTrusted` 守卫：「译」小按钮 click、document mouseup（含「选中即翻」的付费路径）、气泡本体的点击复制、复制 / 置顶 / 加术语三个胶囊、术语表单 input 的 Enter、保存 / 覆盖按钮。合成事件一律静默忽略，口径与 main.js 快捷键守卫（QA F5）一致。胶囊 Enter/Space 的无障碍路径：keydown 先过真按键守卫，再自己派发合成 click，用闭包变量 `keyboardTarget` 只放行这条 click 的原目标——页面脚本伪造不了闭包，把合成事件重定向到别的元素不通过。closed shadow 重构与普通 translate 路径的预算闸门本轮不做，另行排期。回归：`test/selection-gesture.test.mjs` 在假页面逐入口断言合成 mouseup / 合成 click「译」/ 合成点击胶囊 / 改写 input `.value` 后合成保存与覆盖 / 合成 Enter 全部不产生 `translate` 或 `glossary:add`，真手势路径不回归坏。
 - **Edge 商店域排除（P2-1）**。`manifest.json` 的 `exclude_matches` 与 `background.js` `ensureInjected` 的域判定两处一致补 `*://microsoftedge.microsoft.com/*`；注入清单一致性测试只对文件列表，不涉及域名。
