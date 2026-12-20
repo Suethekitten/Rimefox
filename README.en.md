@@ -7,7 +7,7 @@
 <p align="center"><a href="README.md" hreflang="zh-CN">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0" /></a>
   <img src="https://img.shields.io/badge/manifest-v3-6f42c1" alt="Manifest V3" />
   <img src="https://img.shields.io/badge/Chrome%20%2F%20Edge-114%2B-4285F4" alt="Chrome / Edge 114+" />
 </p>
@@ -80,6 +80,8 @@ Most technical guides are in Chinese.
 
 ## License and credits
 
-Rimefox is licensed under [MIT](LICENSE). Third-party sources and licenses, including the bundled PDF.js, are listed in [third-party notices](THIRD-PARTY-NOTICES.md). The popup’s glass dock adapts [Sak’s Liquid Glass Slider](https://github.com/Saknutella/liquid-glass-slider).
+Rimefox’s original work is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This source-available license excludes Anthropic and the other parties defined in Section 2. It permits others to use, modify, distribute, and sell the work subject to its terms. Redistributions must retain the copyright and permission notices and the restrictions in Section 2.
+
+Third-party components, including PDF.js, retain their own licenses. See the [third-party notices](THIRD-PARTY-NOTICES.md). The popup’s glass dock adapts [Sak’s Liquid Glass Slider](https://github.com/Saknutella/liquid-glass-slider).
 
 Rimefox is an independent project. Its subtitle integrations are unofficial and are not affiliated with YouTube, Google, or Bilibili.

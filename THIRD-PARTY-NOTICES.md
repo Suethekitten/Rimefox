@@ -1,6 +1,6 @@
 # 第三方许可证与来源说明
 
-凛狐（Rimefox）自身以 [MIT](LICENSE) 发布。本文件记录项目里实际复用的第三方代码、模型与素材。商店包（Chrome / Edge）也会随包分发本文件、LICENSE 和 licenses/。
+凛狐（Rimefox）的原创内容采用 [MITNC-1.0](LICENSE) 许可。下列第三方代码、模型与素材沿用各自的许可条款。商店包（Chrome / Edge）也会随包分发本文件、LICENSE 和 licenses/。
 
 ## OneAIFW
 

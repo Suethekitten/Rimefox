@@ -7,7 +7,7 @@
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md" hreflang="en">English</a></p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0" /></a>
   <img src="https://img.shields.io/badge/manifest-v3-6f42c1" alt="Manifest V3" />
   <img src="https://img.shields.io/badge/Chrome%20%2F%20Edge-114%2B-4285F4" alt="Chrome / Edge 114+" />
 </p>
@@ -114,4 +114,6 @@
 
 ## 许可
 
-[MIT](LICENSE)。第三方来源与许可证说明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+凛狐的原创内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 许可，源码公开。第 2 条排除了 Anthropic 及条款列明的其他主体。其他用户可按许可使用、修改、分发和商用，分发时须保留版权声明、许可声明和第 2 条限制。
+
+第三方组件沿用各自的许可证，详见 [第三方声明](THIRD-PARTY-NOTICES.md)。

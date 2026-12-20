@@ -65,7 +65,7 @@ Windows 按 INSTALL.md 的命令加 -NoPrompt；macOS 使用 --extension-id。
 
 要求：Windows 10 2004+ 或 Windows 11；本次体验包仅提供 x64，ARM64 尚未验收且没有对应发布包。普通用户不需要安装 .NET SDK 或运行库。当前验证范围和未打包 API 限制见上面的在线 README；Windows S 模式、企业应用控制环境可能不能使用。
 
-Windows 自包含包包含 .NET / C#/WinRT 依赖，其条款见包内 `THIRD-PARTY-NOTICES.md` 和 `licenses/`，不全部适用凛狐自身的 MIT 许可。安装后许可保留在当前版本目录的 `licenses/` 下。
+Windows 自包含包中的 .NET 和 C#/WinRT 依赖沿用各自的许可，详见包内 `THIRD-PARTY-NOTICES.md` 和 `licenses/`。安装后许可保留在当前版本目录的 `licenses/` 下。
 
 在解压目录打开 PowerShell：
 

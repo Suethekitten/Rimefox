@@ -1,6 +1,6 @@
 # Windows connector dependencies
 
-Rimefox's own source is MIT licensed (the package-root LICENSE). The self-contained Windows binary also bundles Microsoft .NET and C#/WinRT assemblies; those components retain their own terms and notices.
+The package-root LICENSE covers Rimefox's own source. The self-contained Windows binary also bundles Microsoft .NET and C#/WinRT assemblies. Those components retain their own terms and notices.
 
 - `licenses/dotnet-library-license.txt`: Microsoft .NET Library License, copied from the SDK distribution used to build this binary. Microsoft's [Windows license information](https://github.com/dotnet/core/blob/main/license-information-windows.md) specifically covers runtimes embedded in single-file Windows applications.
 - `licenses/dotnet-MIT.txt` and `licenses/dotnet-third-party-notices.txt`: copied from the exact `Microsoft.NETCore.App.Runtime.<RID>` package selected by this build.
