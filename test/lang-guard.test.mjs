@@ -160,6 +160,10 @@ t('RF-08：作者名单、技术名词列表、命令、长网址、标识符原
   assert.equal(looksUntranslatedForTarget(canidSrc, canidZh, 'zh-CN'), false, '括号内保留拉丁学名的中文译文不应误判');
   assert.equal(looksUntranslatedForTarget(canidSrc, canidSrc, 'zh-CN'), true, '学名段落英文回显仍应判未翻译');
   assert.equal(looksUntranslatedForTarget(canidSrc, canidHalf, 'zh-CN'), true, '只翻了开头几个字其余仍是英文仍应判未翻译');
+  // 整句英文被包进括号里跟在简短中文前缀后：不能被当成学名括号剥离，仍应判未翻译
+  const parenEchoSrc = 'High-profile applications of AI include advanced web search engines and chatbots.';
+  const parenEchoOut = '中文翻译如下：(High-profile applications of AI include advanced web search engines and chatbots.)';
+  assert.equal(looksUntranslatedForTarget(parenEchoSrc, parenEchoOut, 'zh-CN'), true, '整句英文括号回显不能漏判');
 
   // 普通英文句子即使原样返回也必须判为未翻译
   const proseCases = [

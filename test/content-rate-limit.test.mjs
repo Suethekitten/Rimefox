@@ -403,8 +403,8 @@ await t('budget_exhausted（带恢复时间）：窗口滑过后自动续翻一�
   await rescan(env);
   assert.equal(asked.length, 1);
 
-  // 等到恢复时间（4000 + 50ms）：自动续翻，只请求第 2 段，不重复请求第 1 段
-  await env.timers.advance(4200);
+  // 等到恢复时间（4000 + 200ms）：自动续翻，只请求第 2 段，不重复请求第 1 段
+  await env.timers.advance(4300);
   await flush(30);
   assert.equal(asked.length, 2, '额度恢复后自动续翻一次');
   assert.deepEqual(Array.from(asked[1].texts), ['Pending budget sentence.'], '已翻的段落不重复请求');
@@ -427,7 +427,7 @@ await t('budget_exhausted 自动续翻：每个窗口最多触发一次，续翻
   await start(env);
   assert.equal(asked.length, 1);
 
-  await env.timers.advance(3200);
+  await env.timers.advance(3300);
   await flush(30);
   assert.equal(asked.length, 2, '到期自动续翻一次');
 
@@ -436,6 +436,82 @@ await t('budget_exhausted 自动续翻：每个窗口最多触发一次，续翻
   await flush(30);
   assert.equal(asked.length, 2, '每个窗口最多自动续翻一次，不能循环重试');
   assert.equal(env.timers.timeouts.size, 0);
+});
+
+await t('budget_exhausted 自动续翻到点时若正处于 running：延后补跑仍透传 isBudgetResume，完成后可再次自动续翻且提示去重已重置', async () => {
+  const env = await mainEnv();
+  const u1 = makeUnit('First window paragraph.', 0);
+  const u2 = makeUnit('In-flight scroll paragraph.', 1);
+  const u3 = makeUnit('Second window paragraph.', 2);
+  let releaseInflight = null;
+  const { asked } = install(env, [u1, u2, u3], (msg, n) => {
+    if (n === 1) {
+      return {
+        ok: false,
+        results: msg.texts.map(() => null),
+        errorCode: 'budget_exhausted',
+        budgetScope: 'page',
+        budgetRetryAfterMs: 1000,
+        error: '当前网页翻译请求已达上限，已暂停自动翻译（约 1 秒后自动继续，切换网页可立即翻译）'
+      };
+    }
+    if (n === 2) {
+      return new Promise((resolve) => {
+        releaseInflight = () => resolve({ ok: true, results: msg.texts.map(() => '滚动译文。') });
+      });
+    }
+    if (n === 3) {
+      return { ok: true, results: msg.texts.map(() => '第一窗口恢复译文。') };
+    }
+    if (n === 4) {
+      return {
+        ok: false,
+        results: msg.texts.map(() => null),
+        errorCode: 'budget_exhausted',
+        budgetScope: 'page',
+        budgetRetryAfterMs: 1000,
+        error: '当前网页翻译请求已达上限，已暂停自动翻译（约 1 秒后自动继续，切换网页可立即翻译）'
+      };
+    }
+    return { ok: true, results: msg.texts.map(() => '第二窗口恢复译文。') };
+  });
+
+  // 第一轮仅收集 u1，命中预算上限，排 1200ms 恢复定时器
+  const allUnits = [u1];
+  const origCollect = env.DT.collectAll;
+  env.DT.collectAll = (accept) => origCollect(accept).filter((u) => allUnits.includes(u));
+
+  await start(env);
+  assert.equal(asked.length, 1);
+
+  // 400ms 时加入 u2 并触发增量扫描（1000ms 时发起在途请求），使其在 1200ms 恢复定时器到期时仍处于 running=true
+  await env.timers.advance(400);
+  allUnits.push(u2);
+  await rescan(env); // 推进到 1100ms
+  assert.ok(releaseInflight, '增量补译应当在途');
+  assert.equal(asked.length, 2);
+
+  // 推进到 1200ms 之后：恢复定时器到点时 running===true，应置 pendingBudgetResume=true 并设 dirty
+  await env.timers.advance(200);
+  assert.equal(asked.length, 2);
+
+  // 释放在途请求：finally -> scheduleIncremental() -> 带着 isBudgetResume:true 补翻 u1 并成功重置 budgetResumeUsed
+  releaseInflight();
+  await flush(30);
+  await env.timers.advance(800);
+  await flush(30);
+  assert.equal(asked.length, 3, '延后的自动续翻应补翻 u1');
+
+  // u3 进入新窗口后再次触发 budget_exhausted：因上一轮恢复成功已重置 budgetResumeUsed，仍应自动续翻一次
+  allUnits.push(u3);
+  const beforeSecondBudgetToast = env.toasts.length;
+  await rescan(env);
+  assert.equal(asked.length, 4);
+  assert.ok(env.toasts.slice(beforeSecondBudgetToast).some((x) => /当前网页翻译请求已达上限/.test(x.text)), '恢复后再次撞上限应重新提示一次');
+
+  await env.timers.advance(1300);
+  await flush(30);
+  assert.equal(asked.length, 5, '重置后新窗口仍应自动续翻一次');
 });
 
 await t('RF-06：滚动静默补译首次失败提示一次（带原因），连续滚动不反复弹出同一提示', async () => {

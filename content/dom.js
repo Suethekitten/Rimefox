@@ -1402,7 +1402,7 @@
     if (cs && (cs.display === 'none' || cs.visuallyHidden)) return false;
     if (separateRegion(kid) || kid.matches(PANEL_SELECTOR)) return true;
     if (isStructural(kid) && (!PHRASING_TAGS[tag] || kid.querySelector(BLOCK_SELECTOR))) return true;
-    if (cs && cs.display === 'contents' && wrapsStructural(kid, 0, isFlexOrGrid(parent))) return true;
+    if (wrapsStructural(kid, 0, isFlexOrGrid(parent))) return true;
     if (CONTENT_TAGS[tagOf(parent)]) return false;
     return !!(kid.matches(CONTROL_SELECTOR) || kid.querySelector(CONTROL_SELECTOR));
   }

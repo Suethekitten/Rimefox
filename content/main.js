@@ -67,6 +67,7 @@
   var budgetResumeTimer = 0;
   var budgetResumeAt = 0;
   var budgetResumeUsed = false;
+  var pendingBudgetResume = false;
   // 静默补译（滚动 / 动态内容）首次遇到某类失败时弹一次提示，避免每次滚动反复弹窗。
   var silentFailureToasted = Object.create(null);
   // 用户滚动 / 窗口大小变了：下一次取批前重新按离屏幕的距离排序
@@ -663,6 +664,9 @@
     var count = DT.state.budgetFailed || 0;
     if (count > 0) DT.state.failed = Math.max(0, (DT.state.failed || 0) - count);
     DT.state.budgetFailed = 0;
+    delete silentFailureToasted['budget:page'];
+    delete silentFailureToasted['budget:tab'];
+    delete silentFailureToasted['budget:unavailable'];
     if (!DT.state.failed && DT.state.lastErrorCode === 'budget_exhausted') {
       DT.state.lastError = '';
       DT.state.lastErrorCode = '';
@@ -687,11 +691,12 @@
     budgetResumeTimer = 0;
     budgetResumeAt = 0;
     budgetResumeUsed = false;
+    pendingBudgetResume = false;
   }
 
   function scheduleBudgetResume(waitMs) {
     if (budgetResumeUsed || budgetResumeTimer || !(waitMs > 0)) return;
-    var delay = Math.ceil(waitMs) + 50;
+    var delay = Math.ceil(waitMs) + 200;
     budgetResumeAt = Date.now() + delay;
     budgetResumeTimer = setTimeout(function () {
       budgetResumeTimer = 0;
@@ -700,6 +705,7 @@
       budgetResumeUsed = true;
       clearBudgetFailures();
       if (running) {
+        pendingBudgetResume = true;
         dirty = true;
         return;
       }
@@ -1774,7 +1780,9 @@
         dirty = true;
         return;
       }
-      translatePage({ silent: true });
+      var isResume = pendingBudgetResume;
+      pendingBudgetResume = false;
+      translatePage(isResume ? { silent: true, isBudgetResume: true } : { silent: true });
     }, Math.max(0, incrementalDue - now));
   }
 
@@ -1930,6 +1938,7 @@
         budgetResumeTimer = 0;
         budgetResumeAt = 0;
         budgetResumeUsed = false;
+        pendingBudgetResume = false;
         silentFailureToasted = Object.create(null);
         clearBudgetFailures();
       }
@@ -2406,6 +2415,7 @@
     clearTimeout(budgetResumeTimer);
     budgetResumeTimer = 0;
     budgetResumeAt = 0;
+    pendingBudgetResume = false;
     disarmWatchdog();
     dirty = false;
   }

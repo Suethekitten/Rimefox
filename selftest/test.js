@@ -5377,6 +5377,7 @@
       '<div id="rf04-cardB"><a href="#news1" style="display:block"><img src="" alt="" width="200" height="100"><h2>Headline one</h2><p>Short summary text here.</p><div style="display:flex"><span>2 hrs ago</span><span>World</span></div></a></div>' +
       '<div id="rf04-cardC"><a href="#news2" style="display:contents"><img src="" alt="" width="200" height="100"><h2>Headline two</h2><p>Short summary text here.</p><div style="display:flex"><span>3 hrs ago</span><span>Europe</span></div></a></div>' +
       '<div id="rf04-bbc"><div style="display:block"><a href="#news3" style="display:inline"><div style="display:grid"><div><img src="" alt="" width="200" height="100"></div><div style="display:grid"><div><div><h2>Headline three</h2></div></div><p>BBC summary paragraph.</p><div style="display:flex"><span style="display:block">4 hrs ago</span><div></div><span style="display:block">Asia</span></div></div></div></a></div></div>' +
+      '<div id="rf04-mixed-a">Intro text before card <a href="#m" style="display:inline"><div style="display:grid"><h3>Card title</h3></div></a></div>' +
       '<p id="rf04-prose">Hello <span style="display:contents">beautiful <em>world</em></span> today.</p>' +
       '<div id="rf04-inline-only"><span style="display:contents">Single sentence with <em>emphasis</em> inside.</span></div>';
     document.body.appendChild(box);
@@ -5392,6 +5393,9 @@
       if (rC !== true) return 'cardC 文本：' + rC;
       var rBbc = eq(texts(uBbc), ['Headline three', 'BBC summary paragraph.', '4 hrs ago', 'Asia']);
       if (rBbc !== true) return 'BBC 文本：' + rBbc;
+      var uMixedA = DT.collect(box.querySelector('#rf04-mixed-a'));
+      var rMixedA = eq(texts(uMixedA), ['Intro text before card', 'Card title']);
+      if (rMixedA !== true) return 'mixed-a 文本：' + rMixedA;
       // 正文里的 display:contents 行内元素不拆碎句子
       var uProse = DT.collect(box.querySelector('#rf04-prose'));
       if (uProse.length !== 1 || uProse[0].text !== 'Hello beautiful world today.') return 'prose 被拆碎：' + JSON.stringify(texts(uProse));
