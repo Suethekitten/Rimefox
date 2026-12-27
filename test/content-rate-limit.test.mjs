@@ -89,8 +89,10 @@ function makeTimers() {
 async function boot({ config = {} } = {}) {
   const timers = makeTimers();
   const sent = [];
+  const toasts = [];
   const page = { listener: null };
   const observers = [];
+  const listeners = {};
   const cfg = { hasKey: true, targetLang: 'zh-CN', mode: 'dual', lazy: false, skipSameLang: false, batchSize: 10, concurrency: 1, ...config };
   const sandbox = {
     console,
@@ -127,8 +129,13 @@ async function boot({ config = {} } = {}) {
     document: {
       documentElement: fakeElement(),
       body: fakeElement(),
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener(type, fn) {
+        (listeners[type] || (listeners[type] = [])).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!listeners[type]) return;
+        listeners[type] = listeners[type].filter((one) => one !== fn);
+      },
       getElementById: () => null,
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -172,11 +179,14 @@ async function boot({ config = {} } = {}) {
   DT.inject = () => true;
   DT.sourceChanged = () => false;
   DT.isOwnWrite = () => false;
-  DT.toast = () => {};
+  DT.toast = (text, duration) => { toasts.push({ text: String(text || ''), duration }); };
   vm.runInContext(fs.readFileSync(new URL('content/main.js', root), 'utf8'), sandbox, { filename: 'main.js' });
   await flush();
   return {
     sent,
+    toasts,
+    listeners,
+    location: sandbox.location,
     config: cfg,
     DT,
     page,
@@ -236,6 +246,8 @@ function install(env, units, reply) {
       // 真实 DT.collectPage 每轮创建新的 unit 对象；这里复用对象时清掉上一轮尝试的临时状态。
       u.failed = false;
       u.terminalFailure = false;
+      u.budgetFailure = false;
+      u.__rect = null;
       u.slots = undefined;
       u.ali = undefined;
       if (accept && !accept(u)) continue;
@@ -330,12 +342,12 @@ await t('rateLimited + rate_limited：同批成功单元照常显示，失败单
   assert.equal(env.DT.state.translated, 2);
 });
 
-await t('budget_exhausted：整批失败计数但不自动重试；增量扫描不重发；用户明确重译才再次请求', async () => {
+await t('budget_exhausted（无恢复时间）：整批失败计数但不自动重试；增量扫描不重发；用户明确重译才再次请求', async () => {
   const env = await mainEnv();
   const units = [makeUnit('Budgeted English sentence.', 0)];
   const { injected, asked } = install(env, units, (msg, n) => {
     if (n === 1) {
-      return { ok: false, error: '今日额度已用完', errorCode: 'budget_exhausted', results: [null], failed: 1 };
+      return { ok: false, error: '当前网页翻译请求已达上限，已暂停自动翻译', errorCode: 'budget_exhausted', budgetScope: 'page', budgetRetryAfterMs: 0, results: [null], failed: 1 };
     }
     return { ok: true, results: ['额度恢复后的译文。'] };
   });
@@ -346,7 +358,7 @@ await t('budget_exhausted：整批失败计数但不自动重试；增量扫描�
   assert.equal(env.DT.state.translated, 0);
   assert.equal(env.DT.state.skipped, 0, '失败不能算成跳过 / 已处理');
   assert.equal(env.DT.state.failed, 1);
-  assert.equal(env.timers.timeouts.size, 0, '不安排 5/15/45 自动重试');
+  assert.equal(env.timers.timeouts.size, 0, '无恢复时间时不安排自动续翻定时器');
   assert.deepEqual(retryTimers(env, logFrom), []);
 
   await rescan(env);
@@ -359,6 +371,112 @@ await t('budget_exhausted：整批失败计数但不自动重试；增量扫描�
   assert.deepEqual(injected, ['额度恢复后的译文。']);
   assert.equal(env.DT.state.failed, 0);
   assert.equal(env.DT.state.translated, 1);
+});
+
+await t('budget_exhausted（带恢复时间）：窗口滑过后自动续翻一次，只补未翻段落、已翻的不重复请求', async () => {
+  const env = await mainEnv();
+  const units = [makeUnit('Already translated sentence.', 0), makeUnit('Pending budget sentence.', 1)];
+  const { injected, asked } = install(env, units, (msg, n) => {
+    if (n === 1) {
+      return {
+        ok: true,
+        results: ['已翻译的第一段。', null],
+        errorCode: 'budget_exhausted',
+        budgetScope: 'page',
+        budgetRetryAfterMs: 4000,
+        error: '当前网页翻译请求已达上限，已暂停自动翻译（约 4 秒后自动继续，切换网页可立即翻译）'
+      };
+    }
+    return { ok: true, results: msg.texts.map((text) => '恢复后译：' + text) };
+  });
+  const logFrom = env.timers.log.length;
+  await start(env);
+  assert.equal(asked.length, 1);
+  assert.deepEqual(injected, ['已翻译的第一段。']);
+  assert.equal(env.DT.state.translated, 1);
+  assert.equal(env.DT.state.failed, 1);
+  assert.deepEqual(retryTimers(env, logFrom), [], '不走 5/15/45 退避');
+  // 提示里带部分失败原因（网页额度）
+  assert.ok(env.toasts.some((x) => /1 段失败（当前网页翻译请求已达上限/.test(x.text)), '部分失败提示应带原因：' + JSON.stringify(env.toasts));
+
+  // 窗口未到：增量扫描不提前重发
+  await rescan(env);
+  assert.equal(asked.length, 1);
+
+  // 等到恢复时间（4000 + 50ms）：自动续翻，只请求第 2 段，不重复请求第 1 段
+  await env.timers.advance(4200);
+  await flush(30);
+  assert.equal(asked.length, 2, '额度恢复后自动续翻一次');
+  assert.deepEqual(Array.from(asked[1].texts), ['Pending budget sentence.'], '已翻的段落不重复请求');
+  assert.ok(injected.includes('恢复后译：Pending budget sentence.'));
+  assert.equal(env.DT.state.failed, 0);
+  assert.equal(env.DT.state.translated, 2);
+});
+
+await t('budget_exhausted 自动续翻：每个窗口最多触发一次，续翻仍受限时绝不循环重试', async () => {
+  const env = await mainEnv();
+  const units = [makeUnit('Still limited sentence.', 0)];
+  const { asked } = install(env, units, () => ({
+    ok: false,
+    results: [null],
+    errorCode: 'budget_exhausted',
+    budgetScope: 'tab',
+    budgetRetryAfterMs: 3000,
+    error: '当前标签页翻译请求已达上限，已暂停自动翻译（约 3 秒后自动继续）'
+  }));
+  await start(env);
+  assert.equal(asked.length, 1);
+
+  await env.timers.advance(3200);
+  await flush(30);
+  assert.equal(asked.length, 2, '到期自动续翻一次');
+
+  // 续翻仍然返回 budget_exhausted 后，不能再排定时器循环重试
+  await env.timers.advance(20000);
+  await flush(30);
+  assert.equal(asked.length, 2, '每个窗口最多自动续翻一次，不能循环重试');
+  assert.equal(env.timers.timeouts.size, 0);
+});
+
+await t('RF-06：滚动静默补译首次失败提示一次（带原因），连续滚动不反复弹出同一提示', async () => {
+  const env = await boot({ config: { lazy: true } });
+  await env.timers.advance(5000);
+  const u1 = makeUnit('Top visible paragraph.', 0);
+  const u2 = makeUnit('Scrolled paragraph one.', 1);
+  const u3 = makeUnit('Scrolled paragraph two.', 2);
+  // 首屏只有 u1 在可视区，u2/u3 初始在远下方
+  u2.el.getBoundingClientRect = () => ({ width: 500, height: 20, top: 5000, bottom: 5020 });
+  u3.el.getBoundingClientRect = () => ({ width: 500, height: 20, top: 6000, bottom: 6020 });
+  const units = [u1, u2, u3];
+  install(env, units, (msg, n) => {
+    if (n === 1) return { ok: true, results: ['首屏译文。'] };
+    return {
+      ok: false,
+      results: msg.texts.map(() => null),
+      rateLimited: true,
+      retryAfterMs: 12000,
+      errorCode: 'rate_limited',
+      error: '接口限流，已暂停自动重试，请稍后再试（约 12 秒）'
+    };
+  });
+  await start(env);
+  const afterStartToasts = env.toasts.length;
+  // 第一次滚动让 u2 进入视口 → 静默补译失败，应弹出一次带原因的提示
+  u2.el.getBoundingClientRect = () => ({ width: 500, height: 20, top: 100, bottom: 120 });
+  (env.listeners.scroll || []).forEach((fn) => fn());
+  await env.timers.advance(500);
+  await flush(30);
+  const scrollToasts1 = env.toasts.slice(afterStartToasts);
+  assert.equal(scrollToasts1.length, 1, '滚动补译首次失败应提示一次：' + JSON.stringify(scrollToasts1));
+  assert.match(scrollToasts1[0].text, /接口限流/);
+
+  // 第二次滚动让 u3 进入视口 → 同一类失败，不应再次弹出重复提示
+  u3.el.getBoundingClientRect = () => ({ width: 500, height: 20, top: 200, bottom: 220 });
+  (env.listeners.scroll || []).forEach((fn) => fn());
+  await env.timers.advance(500);
+  await flush(30);
+  const scrollToasts2 = env.toasts.slice(afterStartToasts);
+  assert.equal(scrollToasts2.length, 1, '连续滚动同类失败不反复弹出同一提示');
 });
 
 await t('仅 rateLimited:true（无 errorCode）与仅 errorCode:rate_limited（无 rateLimited 标志）都按终止性失败处理', async () => {

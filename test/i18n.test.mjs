@@ -406,6 +406,27 @@ t('后台新增：接口限流 / 本页翻译请求上限文案有英文（秒�
     translateText('本页翻译请求已达本页上限，已暂停自动翻译'),
     'This page has reached its translation request limit; automatic translation is paused.'
   );
+  assert.equal(
+    translateText('当前网页翻译请求已达上限，已暂停自动翻译'),
+    'This page has reached its translation request limit; automatic translation is paused.'
+  );
+  assert.equal(
+    translateText('当前网页翻译请求已达上限，已暂停自动翻译（约 3 分钟后自动继续，切换网页可立即翻译）'),
+    'This page has reached its translation request limit; automatic translation is paused (resumes in about 3 minutes, or switch to another page to translate immediately).'
+  );
+  assert.equal(
+    translateText('当前标签页翻译请求已达上限，已暂停自动翻译（约 45 秒后自动继续）'),
+    'This tab has reached its translation request limit; automatic translation is paused (resumes in about 45 seconds).'
+  );
+  assert.equal(translateText('输出异常 2'), '2 output error(s)');
+  assert.equal(
+    translateText('有 2 段模型输出异常（目标语言不符），已保留原文。'),
+    '2 paragraph(s) kept original due to unusable model output (wrong target language).'
+  );
+  assert.equal(
+    translateText('有 3 段因格式或结构问题保留原文。'),
+    '3 paragraph(s) kept original because formatting or structure could not be verified.'
+  );
   // describeError() 会在预算错误后附上 detail（page-budget / subtitle-budget / page-budget-unavailable）
   assert.equal(
     translateText('本页翻译请求已达本页上限，已暂停自动翻译（page-budget）'),

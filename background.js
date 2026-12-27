@@ -1,9 +1,22 @@
 // Service worker：翻译中枢。所有请求只发生在后台，content script 不直接碰 API Key。
 import { getConfig, saveConfig, activeConfig, styleById, providerChoices, resolveInputTarget, languageInfoFor, languageOptions, customLanguageFingerprint, normalizeTargetLang, styleFingerprint, normalizeIntensity, publicConfig, hotkeyLabel } from './lib/config.js';
 import { systemPrompt, temperatureFor, promptFingerprint, hasKeepMarks } from './lib/prompt.js';
-import { looksUntranslatedForTarget } from './lib/lang-guard.js';
+import { looksUntranslatedForTarget, looksNoTranslateVerbatim } from './lib/lang-guard.js';
 import { chat, ApiError, CHAT_DEADLINE_MS } from './lib/provider.js';
-import { RETRY_POLICY, PAGE_BUDGET, computeBackoff, retryDelayMs } from './lib/retry.js';
+import {
+  RETRY_POLICY,
+  PAGE_BUDGET,
+  computeBackoff,
+  retryDelayMs,
+  remainingMs,
+  pageBudgetUrlKey,
+  createPageBudgetState,
+  syncPageBudgetUrl,
+  pageBudgetReserve,
+  pageBudgetSettle,
+  pageBudgetSnapshot,
+  pageBudgetMessage
+} from './lib/retry.js';
 import { parseArray, parseAlignedArray, parseArrayFromReasoning, isRunaway, normalizeTranslationBreaks, leaksWrapper } from './lib/parse.js';
 import {
   matchGlossary,
@@ -135,6 +148,34 @@ function inlineOutputStripped(source, output) {
   return checked.ok ? checked.stripped : '';
 }
 
+// 语言守卫口径：以 stripped（不含不可变 <kN> 原子）为主，但若源文 <kN> 内含可译链接标签（<fM>）
+// 且译文确实翻译了该标签（如 <k1><f4>dog</f4></k1> → <k1><f4>家犬</f4></k1>），把这对已翻译的标签
+// 纳入语言判断，避免「物种名在链接内 + 括号里全是拉丁学名」被误判为语言不符；原样保留的链接标签继续忽略。
+function langGuardPair(sourceText, outputText, sourceState, outputState) {
+  if (!sourceState || !sourceState.ok || !outputState || !outputState.ok) {
+    return { source: sourceText, output: String(outputText == null ? '' : outputText) };
+  }
+  const srcParts = [sourceState.stripped];
+  const outParts = [outputState.stripped];
+  const srcMutable = new Set();
+  (sourceState.ranges || []).forEach((r) => {
+    if (r.parent && r.parent.startsWith('k')) srcMutable.add(Number(r.parent.slice(1)));
+  });
+  if (srcMutable.size) {
+    const srcAtoms = new Map((sourceState.atoms || []).map((a) => [a.id, a.text]));
+    for (const atom of outputState.atoms || []) {
+      if (!srcMutable.has(atom.id)) continue;
+      const before = String(srcAtoms.get(atom.id) || '').replace(/\s+/g, ' ').trim();
+      const after = String(atom.text || '').replace(/\s+/g, ' ').trim();
+      if (after && after !== before) {
+        if (before) srcParts.push(before);
+        outParts.push(after);
+      }
+    }
+  }
+  return { source: srcParts.join(' '), output: outParts.join(' ') };
+}
+
 // 明显是一段正文（而不是按钮 / 标签 / 缩写）才把空回包、超长回包算模型失败。
 // 长度和句末标点都要有：短文本可能本来就不需要翻译，不能因此报错。
 function isSubstantialSource(text) {
@@ -149,12 +190,12 @@ function isSubstantialSource(text) {
 // policy：{ languageInfo, intensity, aiContext }，只影响提示词与缓存身份，不额外发起请求。
 // inlineProtocol：A 的 <fN> 行内语义协议；与 B 的 languageInfo / intensity / aiContext 同时生效。
 // spend：字幕预算或普通整页预算的预支器；deadline：整条消息共享的绝对截止时间戳。
-async function translateBatchWithRetry(texts, target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend, deadline) {
+async function translateBatchWithRetry(texts, target, cfg, style, glossary, privacyMasked, align, professional, inlineProtocol, policy, spend, deadline, maxAttemptsOverride) {
   let attempt = 0;
   let lastErr = null;
   const temperature = temperatureFor(cfg, style);
   let mismatch = false;
-  const maxAttempts = Math.max(1, Number(RETRY_POLICY.attempts) || 3);
+  const maxAttempts = Math.max(1, Number(maxAttemptsOverride || RETRY_POLICY.attempts) || 3);
   // 本批命中的用户术语（没命中就是空数组，提示词里不会多出术语段）
   const hits = matchGlossary(glossary, inlineProtocol ? texts.map(inlineVisible) : texts);
   const professionalPrompt = professional.prompt(texts, hits);
@@ -442,13 +483,23 @@ async function subtitleSpendFor(sender) {
 }
 
 // ---------------- 普通整页 / 阅读器付费预算 ----------------
-// 与字幕预算完全独立的一套账本：只有带 tabId 的普通 translate（整页 / 划词 / 输入框 / 阅读器 / 严格复核）
-// 才走这里，字幕请求仍只走 subtitle-budget:*，互不影响。同样复用 lib/subtitle-budget.js 的滑窗纯函数：
-// 发之前预留（一次 chat 最多 2 次 HTTP），发完按实际次数回填；批量按原文字符数计一笔。
-// 账本写 storage.session（窗口也写），service worker 被回收后限额不会从零开始。
+// 与字幕预算完全独立的两层滑窗账本：只有带 tabId 的普通 translate（整页 / 划词 / 输入框 / 阅读器 / 严格复核）
+// 才走这里，字幕请求仍只走 subtitle-budget:*，互不影响。
+// - 当前网页层：按标签页顶层网址（忽略 #，保留 ?）摘要隔离，换网页或 SPA 切地址重置，刷新同一网址不重置；
+//   网页内嵌 iframe 共用顶层网址，不另算一份。
+// - 整个标签页层：仅随 5 分钟滑窗恢复（无永久累计封顶），反复跳转仍受控。
+// 两层账本一并写 storage.session，service worker 被回收后保留，关闭标签页时一起清掉。
 // 没有 tabId 的可信调用（扩展弹窗随手翻译，用户逐次触发）不在此限。
 const pageBudgets = new Map(); // tabId → Promise<state>
 const PAGE_BUDGET_MARK = 'page-budget:';
+
+// 只采信浏览器提供的顶层标签页网址（忽略消息体自报的身份）。
+// iframe（frameId > 0）强制归属顶层标签页网址；无 tab.url 的单测环境仅在顶层帧回退 sender.url。
+function pageBudgetTopUrl(sender) {
+  if (sender && sender.tab && typeof sender.tab.url === 'string' && sender.tab.url) return sender.tab.url;
+  if (sender && !(sender.frameId > 0) && typeof sender.url === 'string' && sender.url) return sender.url;
+  return '';
+}
 
 function pageBudgetFor(slot) {
   if (slot === null) return null;
@@ -457,7 +508,7 @@ function pageBudgetFor(slot) {
   const key = PAGE_BUDGET_MARK + slot;
   const loading = (async () => {
     const got = await chrome.storage.session.get(key);
-    return createBudgetState(Date.now(), got[key]);
+    return createPageBudgetState(Date.now(), got[key], '');
   })().catch(() => {
     // 只有成功读取且没有记录时才从零开始；读失败允许下一次请求重读（当下先失败关闭）。
     if (pageBudgets.get(slot) === loading) pageBudgets.delete(slot);
@@ -478,7 +529,7 @@ function writePageBudgetNow(slot, state) {
     pageBudgetTimers.delete(slot);
   }
   const key = PAGE_BUDGET_MARK + slot;
-  const snap = budgetSnapshot(state);
+  const snap = pageBudgetSnapshot(state);
   const prev = pageBudgetWrites.get(slot) || Promise.resolve();
   const next = prev.then(() => chrome.storage.session.set({ [key]: snap })).catch(() => {});
   pageBudgetWrites.set(slot, next);
@@ -507,28 +558,42 @@ async function pageSpendFor(sender) {
   if (slot === null) return null;
   const state = await pageBudgetFor(slot);
   if (!state) return null;
+  const pageKey = pageBudgetUrlKey(pageBudgetTopUrl(sender));
+  if (syncPageBudgetUrl(state, pageKey, Date.now())) savePageBudget(slot, state, false);
   let stopped = false;
+  let limitScope = '';
+  let limitRetryAfterMs = 0;
   const persist = (force) => savePageBudget(slot, state, force);
   return {
     detail: 'page-budget',
-    message: '本页翻译请求已达本页上限，已暂停自动翻译',
-    limitError() { return budgetLimitError('本页翻译请求已达本页上限，已暂停自动翻译', ''); },
+    message: pageBudgetMessage('page', 0),
+    scope() { return limitScope; },
+    retryAfterMs() { return limitRetryAfterMs; },
+    limitError() {
+      const scope = limitScope || 'page';
+      const err = budgetLimitError(pageBudgetMessage(scope, limitRetryAfterMs), '');
+      err.budgetScope = scope;
+      err.budgetRetryAfterMs = limitRetryAfterMs;
+      return err;
+    },
     blocked() { return stopped; },
     reserve(requests, chars) {
       if (stopped) return null;
       const now = Date.now();
       const cost = { requests: requests || MAX_HTTP_PER_CHAT, chars: chars || 0 };
-      const entry = budgetReserve(state, now, cost, PAGE_BUDGET);
-      if (!entry) {
+      const outcome = pageBudgetReserve(state, now, cost, PAGE_BUDGET);
+      if (!outcome.ok) {
         stopped = true;
+        limitScope = outcome.scope || 'page';
+        limitRetryAfterMs = outcome.retryAfterMs || 0;
         persist(true);
         return null;
       }
-      return { page: entry };
+      return { page: outcome.entry };
     },
     settle(entry, actual) {
       if (!entry) return;
-      budgetSettle(state, entry.page, actual, Date.now());
+      pageBudgetSettle(state, entry.page, actual, Date.now());
       persist(false);
     }
   };
@@ -704,9 +769,10 @@ async function handleTranslate(msg, sender) {
       const checked = inlineProtocol ? inspectInline(text, fixed) : null;
       const cacheSource = source ? source.stripped : text;
       const cacheOutput = checked ? checked.stripped : fixed;
+      const cacheGuard = inlineProtocol ? langGuardPair(cacheSource, cacheOutput, source, checked) : { source: cacheSource, output: cacheOutput };
       const invalid = (checked && (!checked.ok || checked.formatMissing)) || leaksWrapper(text, fixed)
-        || (isSubstantialSource(cacheSource) && (!fixed.trim() || isRunaway(cacheSource, cacheOutput)));
-      if (invalid || looksUntranslatedForTarget(cacheSource, cacheOutput, languageInfo.code || target)) {
+        || (isSubstantialSource(cacheSource) && ((!fixed.trim() && !looksNoTranslateVerbatim(cacheSource)) || isRunaway(cacheSource, cacheOutput)));
+      if (invalid || looksUntranslatedForTarget(cacheGuard.source, cacheGuard.output, languageInfo.code || target)) {
         if (!invalid) usageStats.languageMismatch();
         cache.remove(key);
         alignCache.delete(key);
@@ -900,6 +966,87 @@ async function handleTranslate(msg, sender) {
   // 让它停掉自动翻译、不再每轮重试。预算不随伪造身份重置，只在时间窗口过去后恢复。
   // 普通整页请求走独立的 pageSpend；两条路径二选一，互不挪用对方额度。
   const spend = subtitleSpend || pageSpend;
+  const targetCode = languageInfo.code || target;
+
+  // 单条结果校验（含 RF-07 第 1 步：只有 <fN> 格式出错且全部 <kN> 完整时，本地去掉全部 <fN> 降级为普通译文，0 额外请求）。
+  function evaluateBatchItem(text, rawValue, rawParts) {
+    let value = rawValue;
+    let parts = rawParts || null;
+    if (privacyRows) {
+      const back = restoreText(String(value == null ? '' : value), privacyRows.get(text).tokens, privacyValues);
+      if (!back.ok) {
+        // 占位符丢失 / 被改写 / 对不上：这一段判失败，不输出半截译文，也不缓存
+        return { ok: false, retryableOutput: false, error: new ApiError('本地隐私保护无法还原这段译文，已跳过', 0, back.reason || '') };
+      }
+      value = back.text;
+      parts = null; // 脱敏还原会改变字符偏移，旧对齐不再可靠
+    }
+    // 多转义的字面 \n 在写缓存之前就规范化（对照原文的分行，代码 / 路径原样保留）
+    const beforeBreaks = value;
+    value = normalizeTranslationBreaks(text, value);
+    if (value !== beforeBreaks) parts = null;
+    const sourceState = inlineProtocol ? inspectInline(text, text) : null;
+    const sourceVisible = inlineProtocol ? (sourceState && sourceState.ok ? sourceState.stripped : '') : text;
+    const sourceSubstantial = isSubstantialSource(sourceVisible);
+    // 空正文 / 失控长文先于行内解析：空回包没有 <fN>，如果先跑 inspectInline
+    // 会被误判成 invalid-inline，用户看到的是结构错误而不是模型空回包。
+    if (typeof value === 'string' && !value.trim() && sourceSubstantial && !looksNoTranslateVerbatim(sourceVisible)) {
+      return { ok: false, retryableOutput: true, error: new ApiError('模型返回空译文，已保留原文', 0, 'empty-output'), outputError: 'empty-output' };
+    }
+    // 长度守卫两边都按可见正文比：sourceVisible 不含 <kN> 原子，译文也要去掉原子和标记再比，
+    // 否则链接 / 引用密集的参考文献条目会被误判成失控长文（或在非实质原文时变成空译文）。
+    if (typeof value === 'string' && sourceSubstantial && isRunaway(sourceVisible, inlineProtocol ? inlineOutputStripped(text, value) : value)) {
+      return { ok: false, retryableOutput: true, error: new ApiError('模型返回内容异常偏长，已保留原文', 0, 'runaway-output'), outputError: 'runaway-output' };
+    }
+    let inlineState = inlineProtocol ? inspectInline(text, value) : null;
+    if (inlineState && !inlineState.ok && typeof value === 'string') {
+      // RF-07 第 1 步：只有 <fN> 格式标记出错、所有 <kN> 都完整时，去掉全部 <fN> 重新校验，
+      // 通过且保留实质正文时按普通译文降级显示（formatMissing=true，不写缓存、不增加请求）。
+      const strippedF = value.replace(/<\/?f[1-9]\d{0,2}>/g, '');
+      if (strippedF !== value && strippedF.trim()) {
+        const plainState = inspectInline(text, strippedF);
+        if (plainState.ok && (!sourceSubstantial || plainState.stripped.trim())) {
+          value = strippedF;
+          inlineState = plainState;
+        }
+      }
+    }
+    if (inlineState && !inlineState.ok) {
+      return { ok: false, retryableOutput: true, error: new ApiError('模型返回的行内格式不完整，已保留原文', 0, inlineState.reason), inlineError: inlineState.reason };
+    }
+    // 剥离 <fN> 后再复核可见长度，防止带残缺 <fN> 的失控长文绕过检查。
+    if (typeof value === 'string' && sourceSubstantial && inlineState && isRunaway(sourceVisible, inlineState.stripped)) {
+      return { ok: false, retryableOutput: true, error: new ApiError('模型返回内容异常偏长，已保留原文', 0, 'runaway-output'), outputError: 'runaway-output' };
+    }
+    // 写入前兜底：残留 JSON 包装 / 字段名 / 提示词原句 → 这一条按失败处理，不插进网页、不进缓存
+    if (typeof value === 'string' && leaksWrapper(text, value)) {
+      return { ok: false, retryableOutput: true, error: new ApiError('模型返回的译文里混进了 JSON 格式，已丢弃', 0, '') };
+    }
+    const outputVisible = inlineProtocol && inlineState ? inlineState.stripped : String(value == null ? '' : value);
+    const guardPair = inlineProtocol ? langGuardPair(sourceVisible, outputVisible, sourceState, inlineState) : { source: sourceVisible, output: outputVisible };
+    // 语言守卫必须在写缓存和交给页面之前执行。旧实现只阻止坏结果进缓存，
+    // 仍会把整段英文 / 阿拉伯语当作译文注入，页面看起来就是“漏翻但成功”。
+    if (typeof value === 'string' && looksUntranslatedForTarget(guardPair.source, guardPair.output, targetCode)) {
+      return { ok: false, retryableOutput: true, langMismatch: true, error: new ApiError('模型返回的目标语言不符，已保留原文', 0, 'wrong-language'), outputError: 'wrong-language' };
+    }
+    return { ok: true, value, parts, inlineState, sourceState, sourceVisible, outputVisible };
+  }
+
+  // RF-07 第 2 步：某一段输出异常且本地降级无效时，仅补译出错的这一段，最多 1 次，计入现有额度与 deadline。
+  async function retryFailedItemOnce(text) {
+    if (spend && spend.blocked()) return null;
+    if (remainingMs(deadline, Date.now()) <= 0) return null;
+    const wireOne = privacyRows ? [privacyRows.get(text).masked] : [text];
+    try {
+      const out = await translateBatchWithRetry(wireOne, target, cfg, style, glossary, !!privacyRows, wantAlign, professional, inlineProtocol, policy, spend, deadline, 1);
+      if (!out || !out.texts || out.texts[0] === null) return null;
+      return evaluateBatchItem(text, out.texts[0], (out.aligns && out.aligns[0]) || null);
+    } catch (err) {
+      noteFailure(err);
+      return null;
+    }
+  }
+
   const runs = batches.map((payload) =>
     (async () => {
       await acquire();
@@ -908,62 +1055,36 @@ async function handleTranslate(msg, sender) {
         const wire = privacyRows ? payload.map((text) => privacyRows.get(text).masked) : payload;
         const out = await translateBatchWithRetry(wire, target, cfg, style, glossary, !!privacyRows, wantAlign, professional, inlineProtocol, policy, spend, deadline);
         if (!out || !out.texts) throw new ApiError('模型返回无法解析', 0, '');
+        let consecutiveRetryFails = 0;
         for (let k = 0; k < payload.length; k += 1) {
           const text = payload[k];
-          let value = out.texts[k];
-          let parts = (out.aligns && out.aligns[k]) || null;
-          if (value === null) {
+          if (out.texts[k] === null) {
             // 拆批时一半失败：这一条按失败处理，另一半已经成功的照常写缓存
             settle(text, null, (out.errors && out.errors[k]) || new ApiError('其中一部分译文失败，稍后重试', 0, ''));
             continue;
           }
-          if (privacyRows) {
-            const back = restoreText(String(value == null ? '' : value), privacyRows.get(text).tokens, privacyValues);
-            if (!back.ok) {
-              // 占位符丢失 / 被改写 / 对不上：这一段判失败，不输出半截译文，也不缓存
-              settle(text, null, new ApiError('本地隐私保护无法还原这段译文，已跳过', 0, back.reason || ''));
-              continue;
+          let checked = evaluateBatchItem(text, out.texts[k], (out.aligns && out.aligns[k]) || null);
+          if (!checked.ok && checked.retryableOutput && consecutiveRetryFails < 2) {
+            const retried = await retryFailedItemOnce(text);
+            if (retried && retried.ok) {
+              checked = retried;
+              consecutiveRetryFails = 0;
+            } else {
+              if (retried) checked = retried;
+              consecutiveRetryFails += 1;
             }
-            value = back.text;
-            parts = null; // 脱敏还原会改变字符偏移，旧对齐不再可靠
           }
-          // 多转义的字面 \n 在写缓存之前就规范化（对照原文的分行，代码 / 路径原样保留）
-          const beforeBreaks = value;
-          value = normalizeTranslationBreaks(text, value);
-          if (value !== beforeBreaks) parts = null;
-          const targetCode = languageInfo.code || target;
-          const sourceVisible = inlineProtocol ? inlineStripped(text) : text;
-          const sourceSubstantial = isSubstantialSource(sourceVisible);
-          // 空正文 / 失控长文先于行内解析：空回包没有 <fN>，如果先跑 inspectInline
-          // 会被误判成 invalid-inline，用户看到的是结构错误而不是模型空回包。
-          if (typeof value === 'string' && !value.trim() && sourceSubstantial) {
-            settle(text, null, new ApiError('模型返回空译文，已保留原文', 0, 'empty-output'), null, null, null, 'empty-output');
+          if (!checked.ok) {
+            if (checked.langMismatch) usageStats.languageMismatch();
+            settle(text, null, checked.error, null, null, checked.inlineError || null, checked.outputError || null);
             continue;
           }
-          // 长度守卫两边都按可见正文比：sourceVisible 不含 <kN> 原子，译文也要去掉原子和标记再比，
-          // 否则链接 / 引用密集的参考文献条目会被误判成失控长文（或在非实质原文时变成空译文）。
-          if (typeof value === 'string' && sourceSubstantial && isRunaway(sourceVisible, inlineProtocol ? inlineOutputStripped(text, value) : value)) {
-            settle(text, null, new ApiError('模型返回内容异常偏长，已保留原文', 0, 'runaway-output'), null, null, null, 'runaway-output');
-            continue;
-          }
-          let inlineState = inlineProtocol ? inspectInline(text, value) : null;
-          if (inlineState && !inlineState.ok) {
-            settle(text, null, new ApiError('模型返回的行内格式不完整，已保留原文', 0, inlineState.reason), null, null, inlineState.reason);
-            continue;
-          }
-          // 写入前兜底：残留 JSON 包装 / 字段名 / 提示词原句 → 这一条按失败处理，不插进网页、不进缓存
-          if (typeof value === 'string' && leaksWrapper(text, value)) {
-            settle(text, null, new ApiError('模型返回的译文里混进了 JSON 格式，已丢弃', 0, ''));
-            continue;
-          }
-          const outputVisible = inlineProtocol && inlineState ? inlineState.stripped : String(value == null ? '' : value);
-          // 语言守卫必须在写缓存和交给页面之前执行。旧实现只阻止坏结果进缓存，
-          // 仍会把整段英文 / 阿拉伯语当作译文注入，页面看起来就是“漏翻但成功”。
-          if (typeof value === 'string' && looksUntranslatedForTarget(sourceVisible, outputVisible, targetCode)) {
-            usageStats.languageMismatch();
-            settle(text, null, new ApiError('模型返回的目标语言不符，已保留原文', 0, 'wrong-language'), null, null, null, 'wrong-language');
-            continue;
-          }
+          let value = checked.value;
+          let parts = checked.parts;
+          let inlineState = checked.inlineState;
+          const sourceState = checked.sourceState;
+          const sourceVisible = checked.sourceVisible;
+          const outputVisible = checked.outputVisible;
           let result = '';
           let validation = null;
           if (typeof value === 'string' && value.trim() && !isRunaway(sourceVisible, outputVisible)) {
@@ -972,12 +1093,14 @@ async function handleTranslate(msg, sender) {
               engine: professional, source: text, translation: value, report: validation, budget: reviewBudget,
               review: (sourceText, candidateText, report) => requestReview(sourceText, candidateText, report, spend),
               accept: candidate => {
+                let candidateState = null;
                 if (inlineProtocol) {
-                  const checked = inspectInline(text, candidate);
-                  if (!checked.ok || checked.formatMissing) return false;
+                  candidateState = inspectInline(text, candidate);
+                  if (!candidateState.ok || candidateState.formatMissing) return false;
                 }
-                const candidateVisible = inlineProtocol ? (inspectInline(text, candidate).stripped || candidate) : candidate;
-                return !leaksWrapper(text, candidate) && !isRunaway(text, candidate) && !looksUntranslatedForTarget(sourceVisible, candidateVisible, targetCode);
+                const candidateVisible = inlineProtocol && candidateState ? candidateState.stripped : candidate;
+                const candGuard = inlineProtocol ? langGuardPair(sourceVisible, candidateVisible, sourceState, candidateState) : { source: sourceVisible, output: candidateVisible };
+                return !leaksWrapper(text, candidate) && !isRunaway(sourceVisible, candidateVisible) && !looksUntranslatedForTarget(candGuard.source, candGuard.output, targetCode);
               }
             });
             value = reviewed.translation;
@@ -985,15 +1108,15 @@ async function handleTranslate(msg, sender) {
             if (reviewed.changed) parts = null; // A new translation invalidates the old model offsets.
             if (inlineProtocol) inlineState = inspectInline(text, value);
             const finalVisible = inlineProtocol && inlineState ? inlineState.stripped : value;
+            const finalGuard = inlineProtocol ? langGuardPair(sourceVisible, finalVisible, sourceState, inlineState) : { source: sourceVisible, output: finalVisible };
             // 复核模型也可能把语言改回原文；同样在写页面 / 缓存前拒绝。
-            if (looksUntranslatedForTarget(sourceVisible, finalVisible, targetCode)) {
+            if (looksUntranslatedForTarget(finalGuard.source, finalGuard.output, targetCode)) {
               usageStats.languageMismatch();
               settle(text, null, new ApiError('模型返回的目标语言不符，已保留原文', 0, 'wrong-language'), null, null, null, 'wrong-language');
               continue;
             }
             result = value;
-            // inline 格式缺失（全部 <fN> 被安全省略）时显示译文但不写缓存；
-            // 部分格式缺失会更早按 invalid-inline 失败，绝不会到这里。
+            // inline 格式缺失（全部 <fN> 被安全省略或经本地降级去掉）时显示译文但不写缓存。
             if (!noCache && cache.epoch() === cacheEpoch && !(inlineState && inlineState.formatMissing)) {
               // 隐私保护期间不把译文写进磁盘层（与 cache.js 约定的 { noDisk:true }）。
               cache.set(keys.get(text), value, (cfg.privacyEnabled === true || !!privacyRows) ? { noDisk: true } : undefined);
@@ -1039,7 +1162,17 @@ async function handleTranslate(msg, sender) {
   // 错误码优先级：鉴权暂停 > 预算（沿用原有字幕预算优先） > 仅限流失败时的 rate_limited。
   const errorCode = authErrorCode(firstError) || budgetErrorCode ||
     (rateLimited && !nonRateLimitFailure ? 'rate_limited' : '');
-  const reliabilityFields = rateLimited ? { rateLimited: true, retryAfterMs } : {};
+  const budgetFields = pageBudgetBlocked
+    ? { budgetScope: pageSpend.scope() || 'page', budgetRetryAfterMs: pageSpend.retryAfterMs() || 0 }
+    : {};
+  const reliabilityFields = {
+    ...(rateLimited ? { rateLimited: true, retryAfterMs } : {}),
+    ...budgetFields
+  };
+  if (pageBudgetBlocked && errorCode === 'budget_exhausted') {
+    const budgetErr = pageSpend.limitError();
+    if (!firstError || firstError.code !== 'budget_exhausted') firstError = budgetErr;
+  }
 
   const failed = results.filter((r) => r === null).length;
   // 只报告上下文模式 / 字符数 / 条数，绝不回传上下文正文、页面标题或正文。

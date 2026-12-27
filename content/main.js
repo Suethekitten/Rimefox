@@ -62,6 +62,13 @@
   var CHURN_MAX = 3;
   var retryTimer = 0;
   var retryAt = 0;
+  // 额度恢复自动续翻：按窗口最多触发一次，防止循环重试。
+  var budgetEpoch = 0;
+  var budgetResumeTimer = 0;
+  var budgetResumeAt = 0;
+  var budgetResumeUsed = false;
+  // 静默补译（滚动 / 动态内容）首次遇到某类失败时弹一次提示，避免每次滚动反复弹窗。
+  var silentFailureToasted = Object.create(null);
   // 用户滚动 / 窗口大小变了：下一次取批前重新按离屏幕的距离排序
   var viewMoved = true;
   var lastScrollY = -1;
@@ -606,40 +613,208 @@
     };
   }
 
+  function urlWithoutHash(href) {
+    var s = String(href || '');
+    var at = s.indexOf('#');
+    return at >= 0 ? s.slice(0, at) : s;
+  }
+
   // ---------------- 失败退避 ----------------
   // DT.state.failed = 当前处于失败状态的段落数（有退避记录的单元），不是累计失败次数
   function noteFailure(unit) {
     var prev = unitState(failures, unit);
-    if (!prev) DT.state.failed += 1;
-    var plan = DT.nextRetry(prev, unit.text, Date.now());
+    var prevActive = prev && (prev.budgetEpoch == null || prev.budgetEpoch === budgetEpoch);
+    if (!prevActive) DT.state.failed += 1;
+    var plan = DT.nextRetry(prevActive ? prev : null, unit.text, Date.now());
     setUnitState(failures, unit, { text: unit.text, count: plan.count, until: plan.until });
     return plan.delay;
   }
 
   // 后台限流 / 预算耗尽是终止性失败：计为失败，但不再进入 5/15/45 自动退避重试，
-  // 也不安排补扫定时器。记录置为已放弃，直到源文本变化或用户明确重译 / 改配置
-  // （resetFailures）才重新收集。超时 / 网络错误仍走 noteFailure。
-  function noteTerminalFailure(unit) {
+  // 也不安排普通补扫定时器。额度用完时按窗口恢复时间最多自动续翻一次（scheduleBudgetResume），
+  // 其余情况直到源文本变化或用户明确重译 / 改配置（resetFailures）才重新收集。
+  function noteTerminalFailure(unit, isBudget) {
     var prev = unitState(failures, unit);
-    if (!prev) DT.state.failed += 1;
-    var count = prev && prev.text === unit.text ? prev.count + 1 : 1;
+    var prevActive = prev && prev.text === unit.text && (prev.budgetEpoch == null || prev.budgetEpoch === budgetEpoch);
+    if (!prevActive) DT.state.failed += 1;
+    if (isBudget && (!prevActive || prev.budgetEpoch !== budgetEpoch)) {
+      DT.state.budgetFailed = (DT.state.budgetFailed || 0) + 1;
+    }
+    var count = prevActive ? prev.count + 1 : 1;
     if (count <= DT.RETRY_DELAYS.length) count = DT.RETRY_DELAYS.length + 1;
-    setUnitState(failures, unit, { text: unit.text, count: count, until: 0, abandoned: true });
+    var record = { text: unit.text, count: count, until: 0, abandoned: true };
+    if (isBudget) record.budgetEpoch = budgetEpoch;
+    setUnitState(failures, unit, record);
   }
 
   function clearFailure(unit) {
     var had = unitState(failures, unit);
     if (!had) return;
     dropUnitState(failures, unit);
+    if (had.budgetEpoch != null && had.budgetEpoch !== budgetEpoch) return;
     DT.state.failed = Math.max(0, DT.state.failed - 1);
+    if (had.budgetEpoch === budgetEpoch) {
+      DT.state.budgetFailed = Math.max(0, (DT.state.budgetFailed || 0) - 1);
+    }
+  }
+
+  function clearBudgetFailures() {
+    budgetEpoch += 1;
+    var count = DT.state.budgetFailed || 0;
+    if (count > 0) DT.state.failed = Math.max(0, (DT.state.failed || 0) - count);
+    DT.state.budgetFailed = 0;
+    if (!DT.state.failed && DT.state.lastErrorCode === 'budget_exhausted') {
+      DT.state.lastError = '';
+      DT.state.lastErrorCode = '';
+      DT.state.lastBudgetScope = '';
+      DT.state.lastBudgetRetryAfterMs = 0;
+    }
   }
 
   function resetFailures() {
     failures = new WeakMap();
+    budgetEpoch += 1;
     DT.state.failed = 0;
+    DT.state.budgetFailed = 0;
+    DT.state.lastErrorCode = '';
+    DT.state.lastBudgetScope = '';
+    DT.state.lastBudgetRetryAfterMs = 0;
+    DT.state.lastRateLimitRetryAfterMs = 0;
     clearTimeout(retryTimer);
     retryTimer = 0;
     retryAt = 0;
+    clearTimeout(budgetResumeTimer);
+    budgetResumeTimer = 0;
+    budgetResumeAt = 0;
+    budgetResumeUsed = false;
+  }
+
+  function scheduleBudgetResume(waitMs) {
+    if (budgetResumeUsed || budgetResumeTimer || !(waitMs > 0)) return;
+    var delay = Math.ceil(waitMs) + 50;
+    budgetResumeAt = Date.now() + delay;
+    budgetResumeTimer = setTimeout(function () {
+      budgetResumeTimer = 0;
+      budgetResumeAt = 0;
+      if (!DT.state.enabled || (DT.state.config && DT.state.config.authPaused)) return;
+      budgetResumeUsed = true;
+      clearBudgetFailures();
+      if (running) {
+        dirty = true;
+        return;
+      }
+      translatePage({ silent: true, isBudgetResume: true });
+    }, delay);
+  }
+
+  function formatWaitEn(ms) {
+    if (!(ms > 0)) return '';
+    if (ms >= 60000) {
+      var mins = Math.ceil(ms / 60000);
+      return 'about ' + mins + (mins === 1 ? ' minute' : ' minutes');
+    }
+    var secs = Math.max(1, Math.ceil(ms / 1000));
+    return 'about ' + secs + (secs === 1 ? ' second' : ' seconds');
+  }
+
+  function requestFailureReason() {
+    var code = DT.state.lastErrorCode || '';
+    if (code === 'budget_exhausted') {
+      var scope = DT.state.lastBudgetScope || '';
+      var waitEn = formatWaitEn(DT.state.lastBudgetRetryAfterMs || 0);
+      var en = scope === 'tab'
+        ? (waitEn ? 'tab request limit reached; resumes in ' + waitEn : 'tab request limit reached')
+        : scope === 'page'
+          ? (waitEn ? 'page request limit reached; resumes in ' + waitEn + ' or switch pages' : 'page request limit reached')
+          : 'translation budget unavailable';
+      return {
+        category: 'budget:' + (scope || 'unavailable'),
+        zh: DT.state.lastError || '当前网页翻译请求已达上限，已暂停自动翻译',
+        en: en
+      };
+    }
+    if (code === 'rate_limited') {
+      var rlEn = formatWaitEn(DT.state.lastRateLimitRetryAfterMs || 0);
+      return {
+        category: 'rate_limited',
+        zh: DT.state.lastError || '接口限流，已暂停自动重试',
+        en: rlEn ? 'API rate limited; try again in ' + rlEn : 'API rate limited'
+      };
+    }
+    if (code === 'auth_paused') {
+      return {
+        category: 'auth_paused',
+        zh: DT.state.lastError || '接口鉴权失败，翻译已暂停',
+        en: 'API authentication failed; translation is paused'
+      };
+    }
+    var raw = DT.state.lastError || '';
+    return {
+      category: 'request',
+      zh: raw || '未知错误',
+      en: raw || 'Unknown error'
+    };
+  }
+
+  function outputFailureDetail() {
+    var code = DT.state.lastOutputError || '';
+    if (code === 'wrong-language') return { zh: '目标语言不符', en: 'wrong target language' };
+    if (code === 'empty-output') return { zh: '返回空译文', en: 'empty output' };
+    if (code === 'runaway-output') return { zh: '内容异常偏长', en: 'unusually long output' };
+    return { zh: '', en: '' };
+  }
+
+  function buildFailureNotice(kind) {
+    if (kind === 'request') {
+      var reason = requestFailureReason();
+      if (!DT.state.translated) {
+        return {
+          category: reason.category,
+          duration: 6000,
+          text: DT.uiText('翻译失败：' + reason.zh, 'Translation failed: ' + reason.en)
+        };
+      }
+      return {
+        category: reason.category,
+        duration: 6000,
+        text: DT.uiText(
+          '已翻译 ' + DT.state.translated + ' 段，' + DT.state.failed + ' 段失败（' + reason.zh + '）',
+          'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.failed + ' failed (' + reason.en + ')'
+        )
+      };
+    }
+    if (kind === 'inline_order') {
+      return {
+        category: 'inline_order',
+        duration: 7000,
+        text: DT.uiText(
+          '已翻译 ' + DT.state.translated + ' 段；有 ' + DT.state.inlineOrderFailed + ' 段因链接顺序无法安全重排而保留原文。可切换双语模式查看译文。',
+          'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.inlineOrderFailed + ' kept original because link order could not be preserved safely. Switch to bilingual mode to view the translation.'
+        )
+      };
+    }
+    if (kind === 'output') {
+      var od = outputFailureDetail();
+      return {
+        category: 'output',
+        duration: 6000,
+        text: DT.uiText(
+          '已翻译 ' + DT.state.translated + ' 段，' + DT.state.outputFailed + ' 段模型输出异常' + (od.zh ? '（' + od.zh + '）' : '') + '，已保留原文',
+          'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.outputFailed + ' kept original because the model output was unusable' + (od.en ? ' (' + od.en + ')' : '')
+        )
+      };
+    }
+    if (kind === 'render') {
+      return {
+        category: 'render',
+        duration: 5000,
+        text: DT.uiText(
+          '已翻译 ' + DT.state.translated + ' 段，' + DT.state.renderFailed + ' 段因格式或结构问题保留原文',
+          'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.renderFailed + ' kept original because formatting or structure could not be verified'
+        )
+      };
+    }
+    return null;
   }
 
   // ms 之后补扫一次；已经约好了更早的就不动
@@ -728,6 +903,12 @@
     var retryIn = 0; // 本轮结束后多久补扫一次（有段落在退避中时）
     var collectedFull = false; // 本轮收集是否达到上限
     var progressed = false; // 本轮是否有单元完成或失败
+    var runSawBudget = false;
+    var runBudgetWaitMs = 0;
+    var runHadRequestFailure = false;
+    var prevOrderFailed = DT.state.inlineOrderFailed || 0;
+    var prevOutputFailed = DT.state.outputFailed || 0;
+    var prevRenderFailed = DT.state.renderFailed || 0;
 
     function cancelled() {
       return (embedded && frameUrl !== location.href) || myRun !== runId || !!(DT.state.config && DT.state.config.authPaused);
@@ -824,6 +1005,10 @@
           return false;
         }
         var fail = unitState(failures, unit);
+        if (fail && fail.text === unit.text && fail.budgetEpoch != null && fail.budgetEpoch !== budgetEpoch) {
+          dropUnitState(failures, unit);
+          fail = null;
+        }
         if (fail && fail.text === unit.text) {
           if (fail.abandoned || fail.count > DT.RETRY_DELAYS.length) return false; // 已放弃（限流 / 预算耗尽 / 退避轮完）
           if (now < fail.until) {
@@ -1130,10 +1315,11 @@
         }
       }
 
-      function markFailed(batch, terminal) {
+      function markFailed(batch, terminal, isBudget) {
         batch.forEach(function (seg) {
           queue[seg.ui].failed = true;
           if (terminal) queue[seg.ui].terminalFailure = true;
+          if (isBudget) queue[seg.ui].budgetFailure = true;
         });
       }
 
@@ -1186,6 +1372,7 @@
           DT.log('send failed', err);
           markFailed(batch);
           DT.state.lastError = err && err.message ? err.message : String(err);
+          DT.state.lastErrorCode = '';
           return;
         }
         if (cancelled()) return; // 期间用户点了"还原"，或这一轮已被复位
@@ -1205,9 +1392,27 @@
         }
         beat();
         // 后台限流 / 预算耗尽：本批失败单元封存，成功单元照常注入；超时 / 网络错误仍是 null/异常，走原退避。
-        var terminal = !!(res && (res.rateLimited || res.errorCode === 'rate_limited' || res.errorCode === 'budget_exhausted'));
+        var isBudget = !!(res && res.errorCode === 'budget_exhausted');
+        var isRateLimit = !!(res && (res.rateLimited || res.errorCode === 'rate_limited'));
+        var isAuth = !!(res && res.errorCode === 'auth_paused');
+        var terminal = isBudget || isRateLimit;
+        if (isBudget) {
+          runSawBudget = true;
+          var wait = Number(res.budgetRetryAfterMs) || 0;
+          if (wait > runBudgetWaitMs) runBudgetWaitMs = wait;
+          DT.state.lastErrorCode = 'budget_exhausted';
+          DT.state.lastBudgetScope = res.budgetScope || '';
+          DT.state.lastBudgetRetryAfterMs = wait;
+        } else if (isRateLimit) {
+          DT.state.lastErrorCode = 'rate_limited';
+          DT.state.lastRateLimitRetryAfterMs = Number(res.retryAfterMs) || 0;
+        } else if (isAuth) {
+          DT.state.lastErrorCode = 'auth_paused';
+        } else if (res && res.error) {
+          DT.state.lastErrorCode = '';
+        }
         if (!res || !res.results) {
-          markFailed(batch, terminal);
+          markFailed(batch, terminal, isBudget);
           if (res && res.error) {
             DT.state.lastError = res.error;
             DT.log('batch error', res.error);
@@ -1264,6 +1469,7 @@
             // 槽位留空：本轮不注入，本轮结束后按退避表安排重试。
             queue[seg.ui].failed = true;
             if (terminal) queue[seg.ui].terminalFailure = true;
+            if (isBudget) queue[seg.ui].budgetFailure = true;
           }
         });
         if (DT.beginRenderCache) DT.beginRenderCache();
@@ -1301,7 +1507,8 @@
       if (!cancelled()) {
         queue.forEach(function (unit) {
           if (unit.failed) {
-            if (unit.terminalFailure) noteTerminalFailure(unit);
+            runHadRequestFailure = true;
+            if (unit.terminalFailure) noteTerminalFailure(unit, !!unit.budgetFailure);
             else wantRetry(noteFailure(unit));
             progressed = true;
           } else if (unit.done) {
@@ -1309,37 +1516,46 @@
             progressed = true;
           }
         });
+        if (options.isBudgetResume) {
+          // 恢复后自动续翻已执行过一次：若不再受限则重置标记，若仍撞上限则绝不循环排下一次。
+          if (!runSawBudget) budgetResumeUsed = false;
+        } else if (runSawBudget && runBudgetWaitMs > 0 && !budgetResumeUsed) {
+          scheduleBudgetResume(runBudgetWaitMs);
+        }
       }
 
       if (cancelled()) {
         // 用户中途点了"还原"，或这一轮已被复位，不再弹提示
       } else if (!options.silent) {
-        if (DT.state.failed > 0 && !DT.state.translated) {
-          DT.toast('翻译失败：' + (DT.state.lastError || '未知错误'), 5000);
-        } else if (DT.state.failed > 0) {
-          DT.toast('新增 ' + (DT.state.translated) + ' 段译文，' + DT.state.failed + ' 段失败');
-        } else if (DT.state.inlineOrderFailed > 0) {
-          DT.toast(DT.uiText(
-            '已翻译 ' + DT.state.translated + ' 段；有 ' + DT.state.inlineOrderFailed + ' 段因链接顺序无法安全重排而保留原文。可切换双语模式查看译文。',
-            'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.inlineOrderFailed + ' kept original because link order could not be preserved safely. Switch to bilingual mode to view the translation.'
-          ), 7000);
-        } else if (DT.state.outputFailed > 0) {
-          DT.toast(DT.uiText(
-            '已翻译 ' + DT.state.translated + ' 段，' + DT.state.outputFailed + ' 段模型输出异常，已保留原文且未自动重试',
-            'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.outputFailed + ' kept original because the model output was unusable and was not retried automatically'
-          ), 6000);
-        } else if (DT.state.renderFailed > 0) {
-          DT.toast(DT.uiText(
-            '已翻译 ' + DT.state.translated + ' 段，' + DT.state.renderFailed + ' 段因格式或结构问题保留原文',
-            'Translated ' + DT.state.translated + ' paragraphs; ' + DT.state.renderFailed + ' kept original because formatting or structure could not be verified'
-          ), 5000);
+        var notice = null;
+        if (DT.state.failed > 0) notice = buildFailureNotice('request');
+        else if (DT.state.inlineOrderFailed > 0) notice = buildFailureNotice('inline_order');
+        else if (DT.state.outputFailed > 0) notice = buildFailureNotice('output');
+        else if (DT.state.renderFailed > 0) notice = buildFailureNotice('render');
+        if (notice) {
+          silentFailureToasted[notice.category] = true;
+          DT.toast(notice.text, notice.duration);
         } else if (DT.state.inlinePlacementWarnings > 0) {
           DT.toast(DT.uiText(
             '已翻译 ' + DT.state.translated + ' 段；有 ' + DT.state.inlinePlacementWarnings + ' 段链接或引用位置需要核对，请对照原文确认。',
             'Translated ' + DT.state.translated + ' paragraphs; check link or citation placement in ' + DT.state.inlinePlacementWarnings + ' paragraphs against the original.'
           ), 7000);
         } else {
-          DT.toast('已翻译 ' + queue.length + ' 段' + (deferred ? '，往下滚动会接着翻' : ''));
+          DT.toast(DT.uiText(
+            '已翻译 ' + queue.length + ' 段' + (deferred ? '，往下滚动会接着翻' : ''),
+            'Translated ' + queue.length + ' paragraphs' + (deferred ? '; scroll down to continue' : '')
+          ));
+        }
+      } else {
+        // 滚动 / 动态补译：首次遇到某类失败时提示一次，同一类别连续滚动不反复弹出。
+        var silentNotice = null;
+        if (runHadRequestFailure && DT.state.failed > 0) silentNotice = buildFailureNotice('request');
+        else if ((DT.state.inlineOrderFailed || 0) > prevOrderFailed) silentNotice = buildFailureNotice('inline_order');
+        else if ((DT.state.outputFailed || 0) > prevOutputFailed) silentNotice = buildFailureNotice('output');
+        else if ((DT.state.renderFailed || 0) > prevRenderFailed) silentNotice = buildFailureNotice('render');
+        if (silentNotice && !silentFailureToasted[silentNotice.category]) {
+          silentFailureToasted[silentNotice.category] = true;
+          DT.toast(silentNotice.text, silentNotice.duration);
         }
       }
     } catch (err) {
@@ -1424,6 +1640,7 @@
     DT.state.lastError = '';
     outputFails = new WeakMap();
     failureLog = [];
+    silentFailureToasted = Object.create(null);
     applyChrome();
     // 注意：这里故意不 await —— 弹窗要能立刻拿到状态并开始轮询
     translatePage({ reset: true });
@@ -1454,6 +1671,7 @@
     orderFailureRefs = [];
     outputFails = new WeakMap();
     failureLog = [];
+    silentFailureToasted = Object.create(null);
     resetFailures();
     // 禁用 / 还原：停掉全文档观察器、URL 轮询、看门狗与滚动 / 点击 / 悬停补扫。
     stopScanning();
@@ -1705,7 +1923,16 @@
     if (urlTimer) return;
     urlTimer = setInterval(function () {
       if (location.href === lastUrl) return;
+      var pageChanged = urlWithoutHash(location.href) !== urlWithoutHash(lastUrl);
       lastUrl = location.href;
+      if (pageChanged) {
+        clearTimeout(budgetResumeTimer);
+        budgetResumeTimer = 0;
+        budgetResumeAt = 0;
+        budgetResumeUsed = false;
+        silentFailureToasted = Object.create(null);
+        clearBudgetFailures();
+      }
       // 站点规则可以按路径写：换了网址重新取一次（外观 / 规则跟着新网址走）
       loadConfig().then(function () { if (embedded) syncFrame(); });
       if (!DT.state.enabled) return;
@@ -1740,6 +1967,7 @@
     orderFailureRefs = [];
     outputFails = new WeakMap();
     failureLog = [];
+    silentFailureToasted = Object.create(null);
     resetFailures();
     DT.state.total = 0;
     DT.state.translated = 0;
@@ -2092,6 +2320,7 @@
         // 只清输出失败记录，不清别的缓存，也不会自动发起请求。
         outputFails = new WeakMap();
         failureLog = [];
+        silentFailureToasted = Object.create(null);
         DT.state.outputFailed = 0;
         DT.state.lastOutputError = '';
         scheduleIncremental();
@@ -2174,6 +2403,9 @@
     clearTimeout(retryTimer);
     retryTimer = 0;
     retryAt = 0;
+    clearTimeout(budgetResumeTimer);
+    budgetResumeTimer = 0;
+    budgetResumeAt = 0;
     disarmWatchdog();
     dirty = false;
   }

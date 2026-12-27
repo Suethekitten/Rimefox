@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const argv = process.argv.slice(2);
 const ROOT = argv.includes('--root')
@@ -42,6 +42,7 @@ const SHADOW_ONLY = flag('--shadow-only');
 const ARABIC_ONLY = flag('--arabic-only');
 const MODEL_REPLAY_ONLY = flag('--model-replay-only');
 const INLINE_REPLAY_ONLY = flag('--inline-replay-only');
+const BUDGET_ONLY = flag('--budget-only');
 const CONTROL_ONLY = flag('--control-only');
 const LANGUAGE_ONLY = flag('--language-only');
 const STYLE_PERSIST_ONLY = flag('--style-persist-only');
@@ -630,6 +631,7 @@ const server = http.createServer((req, res) => {
             if (stats.outputMode === 'wrong-language') return String(t);
             if (stats.outputMode === 'empty') return '';
             if (stats.outputMode === 'partial-f' && String(t).includes('REPLAY_INLINE')) return '阅读 <f1>甲</f1> 和<k1>乙</k1>。';
+            if (stats.outputMode === 'broken-k' && String(t).includes('REPLAY_INLINE')) return '阅读 <f1>甲</f1> 和乙。';
             if (stats.outputMode === 'all-missing-f' && String(t).includes('REPLAY_INLINE')) return '阅读甲和<k1>乙</k1>。';
             if (stats.outputMode === 'slice-mixed' && String(t).includes('SLICE_MIXED')) return /<f2>/.test(String(t)) ? '<f2>第二片中文</f2>' : '第一片中文。';
             if (stats.outputMode === 'correct') return arabicZhFake(String(t));
@@ -3211,7 +3213,8 @@ async function inlineFidelityChecks() {
   await pageEval(tab, "document.body.dispatchEvent(new MouseEvent('click',{bubbles:true}));return true;");
   await sleep(700);
   await settled(tab);
-  check('v1确定性错误：稳定页面补扫不重复请求', count === 1 && badCount() === count, count + ' -> ' + badCount());
+  // RF-07 第 2 步：首次批量 + 最多 1 次单段补译（共 2 次），之后稳定页面补扫不再重复请求。
+  check('v1确定性错误：稳定页面补扫不重复请求', count === 2 && badCount() === count, count + ' -> ' + badCount());
   await tabMsg(tab.tabId, { type: 'dt:toggle' });
   const restored = await pageEval(tab, "return {good:document.querySelector('#inline-valid').outerHTML,bad:document.querySelector('#inline-bad').outerHTML,same:document.querySelector('#inline-valid a')===window.originalInlineLink};");
   check('v1整条管线：关闭后精确还原且链接身份不变', restored.good === before.good && restored.bad === before.bad && restored.same, JSON.stringify(restored));
@@ -3573,14 +3576,28 @@ async function inlineReplayChecks() {
   const dom = (selector) => pageEval(tab, "return (() => { const p=document.querySelector(" + JSON.stringify(selector) + "); return {text:p?p.textContent:'',targets:p?p.querySelectorAll('[data-dt-target]').length:0,replaced:p?p.hasAttribute('data-dt-replaced'):false,link:p&&p.querySelector('a')?p.querySelector('a').textContent:''}; })()");
   stats.outputMode = 'partial-f';
   await clear();
+  const sentBeforePartial = stats.sent.length;
   await tabMsg(tab.tabId, { type: 'dt:toggle' });
   await until(async () => { const st = await state(); return st && !st.busy; }, 25000);
   const partial = await state();
   const partialDom = await dom('#replay-inline');
+  const partialCalls = stats.sent.slice(sentBeforePartial).filter((s) => String(s).includes('REPLAY_INLINE')).length;
+  // RF-07 第 1 步：只有 <f2> 缺失且 <k1> 完整时，本地剥离全部 <fN> 降级为普通译文，0 额外请求、链接保留。
+  check('行内重放：只缺一个 <f> 且 <k> 完整 → 降级显示普通译文、链接可点且 0 额外请求', partial && partial.renderFailed === 0 && partial.outputFailed === 0 && partial.skipped === 0 && partialDom.replaced === true && /[\u4e00-\u9fff]/.test(partialDom.text) && /[\u4e00-\u9fff]/.test(partialDom.link) && !/<\/?[fk]\d+>/.test(partialDom.text) && partialCalls === 1, JSON.stringify({ status: partial && { renderFailed: partial.renderFailed, outputFailed: partial.outputFailed, skipped: partial.skipped }, dom: partialDom, partialCalls }));
+  await tabMsg(tab.tabId, { type: 'dt:toggle' });
+
+  stats.outputMode = 'broken-k';
+  await clear();
+  const sentBeforeBrokenK = stats.sent.length;
+  await tabMsg(tab.tabId, { type: 'dt:toggle' });
+  await until(async () => { const st = await state(); return st && !st.busy; }, 25000);
+  const brokenK = await state();
+  const brokenKDom = await dom('#replay-inline');
+  const brokenKCalls = stats.sent.slice(sentBeforeBrokenK).filter((s) => String(s).includes('REPLAY_INLINE')).length;
   const diag = await tabMsg(tab.tabId, { type: 'dt:diagnose' });
   const recent = (diag && diag.failures && diag.failures.recentFailures) || [];
   check('开发诊断：最近失败只含类别 / 长度 / 标记数，不含正文', recent.some((x) => x.code === 'invalid-inline' && x.kind === 'render' && x.sourceLength > 0 && x.sourceMarkers > 0 && !Object.prototype.hasOwnProperty.call(x, 'text')), JSON.stringify(recent.slice(-3)));
-  check('行内重放：只缺一个 <f> → invalid-inline / renderFailed，不写页面', partial && partial.renderFailed > 0 && partial.outputFailed === 0 && partial.skipped === 0 && partialDom.replaced === false, JSON.stringify({ status: partial && { renderFailed: partial.renderFailed, outputFailed: partial.outputFailed, skipped: partial.skipped }, dom: partialDom }));
+  check('行内重放：<k> 缺失 → 最多单段补译 1 次仍判 invalid-inline / renderFailed，不写页面', brokenK && brokenK.renderFailed > 0 && brokenK.outputFailed === 0 && brokenK.skipped === 0 && brokenKDom.replaced === false && brokenKCalls === 2, JSON.stringify({ status: brokenK && { renderFailed: brokenK.renderFailed, outputFailed: brokenK.outputFailed, skipped: brokenK.skipped }, dom: brokenKDom, brokenKCalls }));
   await tabMsg(tab.tabId, { type: 'dt:toggle' });
 
   stats.outputMode = 'all-missing-f';
@@ -3603,6 +3620,143 @@ async function inlineReplayChecks() {
   await tabMsg(tab.tabId, { type: 'dt:toggle' });
   stats.outputMode = '';
   await send('Target.closeTarget', { targetId: tab.targetId }, tab.s);
+}
+
+async function pageBudgetAndNoticeChecks() {
+  console.log('\n[RF-01/RF-06：页面/标签页两层滑窗额度、切页恢复、自动继续与弹窗输出异常提示]');
+  await patchConfig({ uiLang: 'zh', targetLang: 'zh-CN', mode: 'dual', lazy: false, hoverCompare: false, aiContextEnabled: false, privacyEnabled: false, professionalProfile: 'general', medicalMode: false, glossary: [], dockEnabled: false, concurrency: 1 });
+  await clearCache();
+  stats.outputMode = '';
+  const { pageBudgetUrlKey, PAGE_BUDGET } = await import(pathToFileURL(path.join(ROOT, 'lib', 'retry.js')).href);
+  const seedBudget = async (tabId, url, { pageReqs = 0, pageWaitMs = 120000, tabReqs = 0, tabWaitMs = 120000 }) => {
+    const pageKey = pageBudgetUrlKey(url);
+    const now = Date.now();
+    const pageT = now - PAGE_BUDGET.windowMs + pageWaitMs;
+    const tabT = now - PAGE_BUDGET.windowMs + tabWaitMs;
+    const snap = {
+      v: 2,
+      pageKey,
+      page: { at: now, win: pageReqs > 0 ? [{ t: pageT, r: pageReqs, c: 0 }] : [] },
+      tab: { at: now, win: tabReqs > 0 ? [{ t: tabT, r: tabReqs, c: 0 }] : [] }
+    };
+    await swEval(`await chrome.storage.session.set({ ${JSON.stringify('page-budget:' + tabId)}: ${JSON.stringify(snap)} }); return true;`);
+    return { pageKey };
+  };
+
+  // 1) 单页额度将很快过期：先拦截并提示，等待窗口恢复后只自动继续一次把未翻段落补齐
+  const autoUrl = ORIGIN + '/page.html?budget=auto';
+  const autoTab = await openTab(autoUrl);
+  try {
+    const seeded = await seedBudget(autoTab.tabId, autoUrl, { pageReqs: 180, pageWaitMs: 2200, tabReqs: 180, tabWaitMs: 2200 });
+    check('RF-01 隐私：session 存储的页面键只含摘要，不含原始 URL', /^h1:[0-9a-f]{32}$/.test(seeded.pageKey) && !seeded.pageKey.includes('budget=auto'), JSON.stringify(seeded));
+    const reqBefore = stats.requests;
+    await tabMsg(autoTab.tabId, { type: 'dt:toggle' });
+    const blocked = await until(async () => {
+      const st = await tabMsg(autoTab.tabId, { type: 'dt:status' });
+      return st && !st.busy && st.failed > 0 ? st : null;
+    }, 10000);
+    check('RF-01 单页额度耗尽：0 请求拦截，提示包含页面层上限与等待时间',
+      !!blocked && stats.requests === reqBefore && blocked.translated === 0 && /当前网页翻译请求已达上限.*后自动继续/.test(blocked.lastError || ''),
+      JSON.stringify({ reqDelta: stats.requests - reqBefore, status: blocked && { translated: blocked.translated, failed: blocked.failed, lastError: blocked.lastError } }));
+    const resumed = await until(async () => {
+      const st = await tabMsg(autoTab.tabId, { type: 'dt:status' });
+      return st && !st.busy && st.translated >= 3 && st.failed === 0 ? st : null;
+    }, 15000);
+    check('RF-01 滑窗恢复：无需手动点按，约数秒后自动继续补齐译文',
+      !!resumed && stats.requests > reqBefore,
+      JSON.stringify({ reqDelta: stats.requests - reqBefore, status: resumed && { translated: resumed.translated, failed: resumed.failed, lastError: resumed.lastError } }));
+  } finally {
+    await send('Target.closeTarget', { targetId: autoTab.targetId }).catch(() => {});
+  }
+
+  // 2) 同一标签页内：原页刷新仍受单页限流；切到不同 query 立即恢复；SPA pushState 切路径立即恢复
+  const urlA = ORIGIN + '/page.html?budget=same';
+  const urlB = ORIGIN + '/page.html?budget=next';
+  const navTab = await openTab(urlA);
+  try {
+    await clearCache();
+    await seedBudget(navTab.tabId, urlA, { pageReqs: 180, pageWaitMs: 120000, tabReqs: 180, tabWaitMs: 120000 });
+    const req0 = stats.requests;
+    await tabMsg(navTab.tabId, { type: 'dt:toggle' });
+    const stA = await until(async () => { const st = await tabMsg(navTab.tabId, { type: 'dt:status' }); return st && !st.busy && st.failed > 0 ? st : null; }, 10000);
+    check('RF-01 原页 A 额度耗尽后阻止请求', !!stA && stats.requests === req0 && /当前网页翻译请求已达上限/.test(stA.lastError || ''), JSON.stringify(stA && { failed: stA.failed, lastError: stA.lastError }));
+
+    // 刷新同一 URL（原页 A）：同标签页 resume 自动续翻，单页额度不重置、仍以 0 请求拦截
+    const prevOrigin = await evaluate(navTab.s, 'performance.timeOrigin');
+    await send('Page.reload', {}, navTab.s);
+    await until(() => evaluate(navTab.s, `performance.timeOrigin !== ${prevOrigin} && document.readyState === 'complete' && ['off', 'on'].indexOf(document.documentElement.getAttribute('data-dt')) >= 0`), 15000);
+    const stReload = await until(async () => { const st = await tabMsg(navTab.tabId, { type: 'dt:status' }); return st && !st.busy && st.enabled && st.failed > 0 ? st : null; }, 10000);
+    check('RF-01 刷新同一 URL：单页额度不重置，仍然受限', !!stReload && stats.requests === req0 && stReload.translated === 0 && /当前网页翻译请求已达上限/.test(stReload.lastError || ''), JSON.stringify({ reqDelta: stats.requests - req0, status: stReload && { translated: stReload.translated, failed: stReload.failed, lastError: stReload.lastError } }));
+
+    // 同一标签页切到不同 query（urlB）：页面层额度归零，自动续翻立刻成功
+    const prevOriginB = await evaluate(navTab.s, 'performance.timeOrigin');
+    await send('Page.navigate', { url: urlB }, navTab.s);
+    await until(() => evaluate(navTab.s, `performance.timeOrigin !== ${prevOriginB} && location.search === '?budget=next' && ['off', 'on'].indexOf(document.documentElement.getAttribute('data-dt')) >= 0`), 15000);
+    const stB = await until(async () => { const st = await tabMsg(navTab.tabId, { type: 'dt:status' }); return st && !st.busy && st.translated >= 3 ? st : null; }, 15000);
+    check('RF-01 切到同标签页不同 query URL：立即翻译成功，不把整标签页锁死', !!stB && stats.requests > req0 && stB.failed === 0, JSON.stringify(stB && { translated: stB.translated, failed: stB.failed }));
+  } finally {
+    await send('Target.closeTarget', { targetId: navTab.targetId }).catch(() => {});
+  }
+
+  // 3) SPA history.pushState 切换 URL（非 hash）：单页限流立即解除并可补译
+  const spaA = ORIGIN + '/page.html?spa=1';
+  const spaTab = await openTab(spaA);
+  try {
+    await clearCache();
+    await seedBudget(spaTab.tabId, spaA, { pageReqs: 180, pageWaitMs: 120000, tabReqs: 180, tabWaitMs: 120000 });
+    const reqSpa0 = stats.requests;
+    await tabMsg(spaTab.tabId, { type: 'dt:toggle' });
+    await until(async () => { const st = await tabMsg(spaTab.tabId, { type: 'dt:status' }); return st && !st.busy && st.failed > 0 ? st : null; }, 10000);
+    await pageEval(spaTab, "history.pushState({}, '', '/page.html?spa=2'); return location.search;");
+    // 切换页面后，内容脚本检测到 URL 变化会清掉预算失败标记并可立即翻完
+    await until(async () => {
+      const st = await tabMsg(spaTab.tabId, { type: 'dt:status' });
+      return st && !st.busy && st.translated >= 3;
+    }, 15000);
+    const stSpa = await tabMsg(spaTab.tabId, { type: 'dt:status' });
+    check('RF-01 SPA history.pushState 换页：无需刷新即解除上一页限流并完成翻译',
+      !!stSpa && stSpa.translated >= 3 && stSpa.failed === 0 && stats.requests > reqSpa0,
+      JSON.stringify({ reqDelta: stats.requests - reqSpa0, status: stSpa && { translated: stSpa.translated, failed: stSpa.failed } }));
+  } finally {
+    await send('Target.closeTarget', { targetId: spaTab.targetId }).catch(() => {});
+  }
+
+  // 4) 标签页级滑窗耗尽（720 次）：即使切到新 URL 仍受标签页层限流，并显示标签页提示
+  const tabLimitUrl = ORIGIN + '/page.html?budget=tab-limit';
+  const tabLimit = await openTab(tabLimitUrl);
+  try {
+    await clearCache();
+    await seedBudget(tabLimit.tabId, ORIGIN + '/page.html?budget=other-url', { pageReqs: 0, pageWaitMs: 120000, tabReqs: 720, tabWaitMs: 120000 });
+    const reqTab0 = stats.requests;
+    await tabMsg(tabLimit.tabId, { type: 'dt:toggle' });
+    const stTab = await until(async () => { const st = await tabMsg(tabLimit.tabId, { type: 'dt:status' }); return st && !st.busy && st.failed > 0 ? st : null; }, 10000);
+    check('RF-01 标签页级兜底上限：换 URL 后仍受标签页 5 分钟滑窗拦截并显示标签页文案',
+      !!stTab && stats.requests === reqTab0 && stTab.translated === 0 && /当前标签页翻译请求已达上限/.test(stTab.lastError || ''),
+      JSON.stringify({ reqDelta: stats.requests - reqTab0, status: stTab && { translated: stTab.translated, failed: stTab.failed, lastError: stTab.lastError } }));
+  } finally {
+    await send('Target.closeTarget', { targetId: tabLimit.targetId }).catch(() => {});
+  }
+
+  // 5) RF-06 弹窗：模型输出异常（wrong-language）时显示「输出异常 N」胶囊和具体原因
+  await clearCache();
+  stats.outputMode = 'wrong-language';
+  const outTab = await openTab(ORIGIN + '/english.html');
+  const popup = await openPopupFor(outTab, '翻译此页');
+  try {
+    await realClick(popup.pop, '#toggle');
+    const stOut = await until(async () => { const st = await tabMsg(outTab.tabId, { type: 'dt:status' }); return st && !st.busy && st.outputFailed > 0 ? st : null; }, 20000);
+    const popState = await until(async () => {
+      const p = await readPopupState(popup.pop);
+      return p.state === 'error' && /输出异常/.test(p.count) ? p : null;
+    }, 10000);
+    check('RF-06 弹窗输出异常可见：胶囊显示「输出异常 N」，明细说明目标语言不符',
+      !!stOut && !!popState && /输出异常\s+\d+/.test(popState.count) && /目标语言不符/.test(popState.stat),
+      JSON.stringify({ status: stOut && { outputFailed: stOut.outputFailed, failed: stOut.failed }, popup: popState && { state: popState.state, count: popState.count, stat: popState.stat } }));
+  } finally {
+    stats.outputMode = '';
+    await send('Target.closeTarget', { targetId: popup.targetId }).catch(() => {});
+    await send('Target.closeTarget', { targetId: outTab.targetId }).catch(() => {});
+  }
 }
 
 async function stylePersistenceChecks() {
@@ -4180,6 +4334,8 @@ try {
     await modelReplayChecks();
   } else if (INLINE_REPLAY_ONLY) {
     await inlineReplayChecks();
+  } else if (BUDGET_ONLY) {
+    await pageBudgetAndNoticeChecks();
   } else if (CONTROL_ONLY) {
     await controlChecks();
   } else if (LANGUAGE_ONLY) {
@@ -4208,6 +4364,7 @@ try {
     await arabicChecks();
     await modelReplayChecks();
     await inlineReplayChecks();
+    await pageBudgetAndNoticeChecks();
     await controlChecks();
     stats.outputMode = '';
     stats.arabicFixture = false;

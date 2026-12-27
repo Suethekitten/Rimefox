@@ -3,7 +3,7 @@
 // 运行：node test/lang-guard.test.mjs
 import assert from 'node:assert/strict';
 
-import { looksForeignForTarget, looksUntranslatedForTarget } from '../lib/lang-guard.js';
+import { looksForeignForTarget, looksUntranslatedForTarget, looksNoTranslateVerbatim } from '../lib/lang-guard.js';
 
 let pass = 0;
 let fail = 0;
@@ -129,6 +129,50 @@ t('空值 / 非字符串 / 坏目标语言：不抛异常，一律放行', () =>
   assert.equal(looksForeignForTarget(undefined, undefined), false);
   assert.equal(looksForeignForTarget(123, 'en'), false);
   assert.equal(looksForeignForTarget(ZH_PROSE, ''), false);
+});
+
+t('RF-08：作者名单、技术名词列表、命令、长网址、标识符原样返回时按无需翻译放行；普通英文句子仍判未翻译', () => {
+  const verbatimCases = [
+    'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, Illia Polosukhin',
+    'A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N. Gomez, L. Kaiser, I. Polosukhin',
+    'TypeScript, JavaScript, Python, Rust, Go, Docker, Kubernetes, PostgreSQL, Redis, GraphQL, Node.js, Next.js',
+    'npm install --save-dev @types/node typescript eslint prettier vitest',
+    'https://github.com/microsoft/vscode/blob/main/src/vs/workbench/browser/parts/editor/editor.ts?ref=main',
+    'org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration'
+  ];
+  verbatimCases.forEach((src) => {
+    assert.equal(looksNoTranslateVerbatim(src), true, '应识别为无需翻译：' + src);
+    assert.equal(looksUntranslatedForTarget(src, src, 'zh-CN'), false, '原样返回不应判为 wrong-language：' + src);
+  });
+  // 名单 / 词表仅把英文逗号换为中文顿号时也放行
+  assert.equal(
+    looksUntranslatedForTarget(
+      'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez',
+      'Ashish Vaswani、Noam Shazeer、Niki Parmar、Jakob Uszkoreit、Llion Jones、Aidan N. Gomez',
+      'zh-CN'
+    ),
+    false
+  );
+  // 中文译文括号内保留大量拉丁学名（Wikipedia Fox 实测用例）不误判；英文回显与半截英文仍判失败
+  const canidSrc = 'The South American canids, including the bush dog (Speothos venaticus), hoary fox (Lycalopex uetulus), crab-eating fox (Cerdocyon thous) and maned wolf (Chrysocyon brachyurus).';
+  const canidZh = '南美犬科动物，包括薮犬（Speothos venaticus）、灰狐（Lycalopex uetulus）、食蟹狐（Cerdocyon thous）和鬃狼（Chrysocyon brachyurus）。';
+  const canidHalf = '南美犬科动物，including the bush dog (Speothos venaticus), hoary fox (Lycalopex uetulus), crab-eating fox (Cerdocyon thous) and maned wolf (Chrysocyon brachyurus).';
+  assert.equal(looksUntranslatedForTarget(canidSrc, canidZh, 'zh-CN'), false, '括号内保留拉丁学名的中文译文不应误判');
+  assert.equal(looksUntranslatedForTarget(canidSrc, canidSrc, 'zh-CN'), true, '学名段落英文回显仍应判未翻译');
+  assert.equal(looksUntranslatedForTarget(canidSrc, canidHalf, 'zh-CN'), true, '只翻了开头几个字其余仍是英文仍应判未翻译');
+
+  // 普通英文句子即使原样返回也必须判为未翻译
+  const proseCases = [
+    EN_PROSE,
+    'High-profile applications of AI include advanced web search engines, chatbots, virtual assistants, autonomous vehicles and content generation.',
+    'The quick brown fox jumps over the lazy dog, and then it runs across the green field.',
+    'First, open the file. Second, edit the config. Third, save the changes. Fourth, restart the app.',
+    'Dogs bark, cats meow, birds sing, fish swim, horses gallop.'
+  ];
+  proseCases.forEach((src) => {
+    assert.equal(looksNoTranslateVerbatim(src), false, '普通英文句子不能被放行：' + src);
+    assert.equal(looksUntranslatedForTarget(src, src, 'zh-CN'), true, '普通英文句子原样返回应判为 wrong-language：' + src);
+  });
 });
 
 t('幂等：同一段文字多次判定结果一致', () => {

@@ -100,7 +100,7 @@ function renderState() {
   if (currentCfg.authPaused) state = 'error';
   else if (!supported) state = 'unsupported';
   else if (status.busy) state = 'busy';
-  else if (status.failed && status.lastError) state = 'error';
+  else if ((status.failed && status.lastError) || (status.enabled && status.outputFailed)) state = 'error';
   else if (status.enabled) state = 'on';
   el.statusBox.dataset.state = state;
 
@@ -217,15 +217,32 @@ function render() {
     const parts = [];
     if (status.skipped) parts.push(t('跳过 ' + status.skipped));
     if (status.failed) parts.push(t('失败 ' + status.failed));
+    if (status.outputFailed) parts.push(t('输出异常 ' + status.outputFailed));
     if (status.renderFailed) parts.push(t('保留原文 ' + status.renderFailed));
     if (status.safeDegraded) parts.push(t('安全调整 ' + status.safeDegraded));
     if (!parts.length && status.total) parts.push(t('共 ' + status.total + ' 段'));
     count = parts.join(' · ');
     if (status.failed && status.lastError) detail = t('失败原因：') + t(status.lastError);
   }
+  if (status.enabled && status.outputFailed) {
+    const outReason = status.lastOutputError === 'wrong-language'
+      ? '（目标语言不符）'
+      : status.lastOutputError === 'empty-output'
+        ? '（返回空译文）'
+        : status.lastOutputError === 'runaway-output'
+          ? '（内容异常偏长）'
+          : '';
+    const outMsg = t('有 ' + status.outputFailed + ' 段模型输出异常' + outReason + '，已保留原文。');
+    detail = detail ? detail + '\n' + outMsg : outMsg;
+  }
   if (status.enabled && status.inlineOrderFailed) {
     const order = t('链接顺序无法安全重排，已保留原文。可切换双语模式查看译文。');
     detail = detail ? detail + '\n' + order : order;
+  }
+  const otherRenderFailed = Math.max(0, (status.renderFailed || 0) - (status.inlineOrderFailed || 0));
+  if (status.enabled && otherRenderFailed > 0) {
+    const formatMsg = t('有 ' + otherRenderFailed + ' 段因格式或结构问题保留原文。');
+    detail = detail ? detail + '\n' + formatMsg : formatMsg;
   }
   if (status.enabled && status.qualityWarnings) {
     const warning = status.inlineOrderFailed || status.inlinePlacementWarnings

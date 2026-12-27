@@ -161,6 +161,25 @@
   DT.endRenderCache = function () {
     renderStyles = null;
   };
+  // 读屏软件专用的「视觉隐藏」样式（.sr-only / .visually-hidden）：
+  // 必须同时满足：绝对 / 固定定位、宽高均不超过 1px，且有裁剪（clip / clip-path / overflow: hidden|clip）。
+  // 不因 opacity: 0 或 visibility: hidden 跳过（下拉菜单 / 悬浮浮层会用这两种方式隐藏）。
+  function isVisuallyHiddenStyle(cs) {
+    if (!cs) return false;
+    if (cs.position !== 'absolute' && cs.position !== 'fixed') return false;
+    var w = parseFloat(cs.width);
+    var h = parseFloat(cs.height);
+    if (isNaN(w) || isNaN(h) || w > 1 || h > 1) return false;
+    var clip = cs.clip || '';
+    if (clip && clip !== 'auto' && clip !== 'none') return true;
+    var clipPath = cs.clipPath || '';
+    if (clipPath && clipPath !== 'none') return true;
+    var ov = cs.overflow || '';
+    var ovx = cs.overflowX || '';
+    var ovy = cs.overflowY || '';
+    return ov === 'hidden' || ov === 'clip' || (ovx === 'hidden' && ovy === 'hidden') || (ovx === 'clip' && ovy === 'clip');
+  }
+
   function styleOf(el) {
     var cache = scanStyles || renderStyles;
     if (cache) {
@@ -173,6 +192,8 @@
     } catch (err) {
       cs = null;
     }
+    var pos = cs ? cs.position : '';
+    var vHidden = (pos === 'absolute' || pos === 'fixed') ? isVisuallyHiddenStyle(cs) : false;
     // 缓存时复制成普通对象：CSSStyleDeclaration 是实时的，读过一次后
     // 页面再插入节点，再读任意属性都可能触发 style recalc（3000 段注入会变成 O(n²)）。
     var snap = cs
@@ -180,7 +201,8 @@
           display: cs.display,
           whiteSpace: cs.whiteSpace,
           whiteSpaceCollapse: cs.whiteSpaceCollapse,
-          position: cs.position,
+          position: pos,
+          visuallyHidden: vHidden,
           float: cs.float,
           width: cs.width,
           fontSize: cs.fontSize,
@@ -246,11 +268,11 @@
     if (typeof cls === 'string' && /(^|\s)(notranslate|no-translate)(\s|$)/.test(cls)) return true;
     var cs = styleOf(el);
     if (cs) {
-      // 只跳过真正不参与布局的元素。
+      // 只跳过真正不参与布局的元素，以及读屏软件专用的视觉隐藏元素（绝对定位 + ≤1px + 裁剪）。
       // 注意：很多导航下拉菜单、悬浮卡片是用 opacity:0 / visibility:hidden
       // 藏起来的，它们有布局、悬停就会显示 —— 如果也跳过，菜单展开后
       // 里面就是原文（"GAME 下面没翻译"就是这么来的）。
-      if (cs.display === 'none') return true;
+      if (cs.display === 'none' || cs.visuallyHidden) return true;
     }
     return false;
   }
@@ -292,7 +314,7 @@
             continue;
           }
           var cs = styleOf(kid);
-          if (cs && cs.display === 'none') continue;
+          if (cs && (cs.display === 'none' || cs.visuallyHidden)) continue;
           visit(kid, cs ? keepsBreaks(cs) : keep);
         }
       }
@@ -448,7 +470,7 @@
       acceptNode: function (node) {
         if (node.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
         var style = getComputedStyle(node);
-        return node.hidden || style.display === 'none' || style.visibility === 'hidden' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        return node.hidden || style.display === 'none' || style.visibility === 'hidden' || isVisuallyHiddenStyle(style) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
       }
     });
     for (var node = walker.nextNode(); node; node = walker.nextNode()) out.push(node);
@@ -695,7 +717,7 @@
     if (!got) return false;
     var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (var t = walker.nextNode(); t; t = walker.nextNode()) {
-      if (!/\S/.test(t.nodeValue || '')) continue;
+      if (!/\S/.test(t.nodeValue || '') || hiddenWithin(t, el)) continue;
       var parent = t.parentElement;
       if (!(parent && parent.closest && parent.closest('a'))) return true;
     }
@@ -726,7 +748,7 @@
       var seen = false;
       var all = true;
       for (var t = walker.nextNode(); t; t = walker.nextNode()) {
-        if (!/\S/.test(t.nodeValue || '')) continue;
+        if (!/\S/.test(t.nodeValue || '') || hiddenWithin(t, el)) continue;
         seen = true;
         if (!control.contains(t)) { all = false; break; }
       }
@@ -789,7 +811,7 @@
     if (kid.getAttribute('contenteditable') === '' || kid.getAttribute('contenteditable') === 'true') return false;
     if (kid.isContentEditable || kid.hidden) return false;
     var cs = styleOf(kid);
-    if (cs && cs.display === 'none') return false;
+    if (cs && (cs.display === 'none' || cs.visuallyHidden)) return false;
     return !breaksFlow(parent, kid);
   }
 
@@ -841,10 +863,42 @@
     return -1;
   }
 
-  // 给单元挂上保留区；整段只剩保留内容（没有可翻的字）返回 false。
+  // 判断这一段自己的文字流里是否包含需要当原子保护的普通链接：
+  // - 扫描本段实际收集的 chars（自然跳过 partial 段落里已剥离的 <h2>/<h3> 等块级子元素）；
+  // - 本段有可翻译普通链接，且存在链接外正文（如 hist/blog2）或包含 ≥2 个不同链接（如 row 并排双链接）；
+  // - 仅对 content 区域生效（不改变导航 / 控件行为），且链接自身不含块级子元素。
+  function unitNeedsPlainLinks(unit, el) {
+    if (!unit || !el || !unit.map || !unit.map.chars) return false;
+    var seenNodes = new Set();
+    var links = new Set();
+    var hasPlainLink = false;
+    var hasNonLink = false;
+    var chars = unit.map.chars;
+    for (var i = 0; i < chars.length; i += 1) {
+      var c = chars[i];
+      if (!c || !c.node || seenNodes.has(c.node)) continue;
+      seenNodes.add(c.node);
+      if (!/\S/.test(c.node.nodeValue || '')) continue;
+      var a = c.node.parentElement && c.node.parentElement.closest ? c.node.parentElement.closest('a[href]') : null;
+      if (!a || !el.contains(a) || a === el) {
+        hasNonLink = true;
+        continue;
+      }
+      links.add(a);
+      if (!hasPlainLink && isPlainLinkEl(a) && !isProtectedEl(a) && !isCitationEl(a) && !isXrefEl(a) && !isMentionEl(a)) {
+        if (!(a.querySelector && a.querySelector(BLOCK_SELECTOR))) hasPlainLink = true;
+      }
+    }
+    if (!hasPlainLink || (!hasNonLink && links.size < 2)) return false;
+    var area = unit.area || (unit.area = DT.areaOf(el));
+    return area === 'content';
+  }
+
+  // 给单元挂上保留区；整段只剩不可翻保留内容（没有可翻的字）返回 false。
   // inside：hasKeepInside(el) 的结果，同一容器的各段共用（每段都 querySelector 一遍，长容器会变成 O(n²)）
   function attachKeep(unit, el, inside) {
-    unit.keep = inside ? keepRangesOf(el, unit.map.chars, unit.text, inside === 'links') : [];
+    var withLinks = inside === 'links' || unitNeedsPlainLinks(unit, el);
+    unit.keep = (inside || withLinks) ? keepRangesOf(el, unit.map.chars, unit.text, withLinks) : [];
     if (!unit.keep.length) {
       attachInline(unit);
       return true;
@@ -855,7 +909,11 @@
       rest += unit.text.slice(at, k.start);
       at = k.end;
     });
-    if (!/\S/.test(rest + unit.text.slice(at))) return false;
+    // 并排双链接（row）里所有可见文字都在普通链接内，但这些链接本身会走 v1 翻译标签，不能按“纯不可翻译保留区”丢弃。
+    var hasTranslatableLink = unit.keep.some(function (k) {
+      return k.kind === 'link' && !!k.text && k.text.indexOf('\n') < 0 && k.text.length <= 600 && !isProtectedEl(k.el);
+    });
+    if (!/\S/.test(rest + unit.text.slice(at)) && !hasTranslatableLink) return false;
     unit.wire = DT.units.keepWrap(unit.text, unit.keep);
     attachInline(unit);
     return true;
@@ -1024,7 +1082,7 @@
         else if (tagOf(cur) === 'BR') nodes.push({ node: cur, value: null });
         else {
           var cs = styleOf(cur);
-          if (cs && cs.display === 'none') descend = false;
+          if (cs && (cs.display === 'none' || cs.visuallyHidden)) descend = false;
         }
       }
       if (!bounds && cur === last) return nodes;
@@ -1123,12 +1181,12 @@
     return true;
   }
 
-  // 文本节点在 root 里是否被 display:none / hidden 的祖先藏起来（无障碍前缀、折叠说明）。
+  // 文本节点在 root 里是否被 display:none / hidden / 视觉隐藏的祖先藏起来（无障碍前缀、折叠说明）。
   function hiddenWithin(node, root) {
     for (var p = node.parentElement; p && p !== root; p = p.parentElement) {
       if (p.hidden) return true;
       var cs = styleOf(p);
-      if (cs && cs.display === 'none') return true;
+      if (cs && (cs.display === 'none' || cs.visuallyHidden)) return true;
     }
     return false;
   }
@@ -1288,6 +1346,30 @@
     );
   }
 
+  // display: contents 元素自身不产生盒模型，改看其内部子元素；
+  // <a> 等行内容器在 HTML5 透明内容模型里也会包着 <div>/<h2>/<p>（如 BBC 新闻小卡片的 <a display:inline><div display:grid>...</div></a>）。
+  // 仅当内部确实包含可见块级 / 独立区域 / 面板子元素时返回 true；正文里只包着行内文字或强调的 contents / <a> 返回 false，不拆碎句子。
+  function wrapsStructural(el, depth, flexParent) {
+    if (!el || el.nodeType !== 1 || (depth || 0) > 4) return false;
+    var cs = styleOf(el);
+    var isContents = !!cs && cs.display === 'contents';
+    var tag = tagOf(el);
+    if (!isContents && tag !== 'A' && !PHRASING_TAGS[tag]) return false;
+    var kids = el.children;
+    for (var i = 0; i < kids.length; i += 1) {
+      var k = kids[i];
+      if (isSkipped(k)) continue;
+      var ktag = tagOf(k);
+      if (separateRegion(k) || k.matches(PANEL_SELECTOR)) return true;
+      if (isStructural(k)) {
+        // flex / grid 父级会把 display:contents 里的行内子标签块化；行内标签仅在自身也包着块级元素时才算打断。
+        if (!flexParent || !PHRASING_TAGS[ktag] || BLOCK_TAGS[ktag] || (k.querySelector && k.querySelector(BLOCK_SELECTOR))) return true;
+      }
+      if (wrapsStructural(k, (depth || 0) + 1, flexParent)) return true;
+    }
+    return false;
+  }
+
   function isFlexOrGrid(el) {
     var cs = styleOf(el);
     return !!cs && /flex|grid/.test(cs.display);
@@ -1317,9 +1399,10 @@
     if (tag === 'BR' || (SKIP_TAGS[tag] && tag !== 'PRE')) return false;
     if (kid.hidden) return false;
     var cs = styleOf(kid);
-    if (cs && cs.display === 'none') return false;
+    if (cs && (cs.display === 'none' || cs.visuallyHidden)) return false;
     if (separateRegion(kid) || kid.matches(PANEL_SELECTOR)) return true;
     if (isStructural(kid) && (!PHRASING_TAGS[tag] || kid.querySelector(BLOCK_SELECTOR))) return true;
+    if (cs && cs.display === 'contents' && wrapsStructural(kid, 0, isFlexOrGrid(parent))) return true;
     if (CONTENT_TAGS[tagOf(parent)]) return false;
     return !!(kid.matches(CONTROL_SELECTOR) || kid.querySelector(CONTROL_SELECTOR));
   }
@@ -1392,7 +1475,7 @@
     for (var i = 0; i < kids.length; i += 1) {
       if (isSkipped(kids[i])) continue;
       usable += 1;
-      if (isStructural(kids[i]) || separateRegion(kids[i]) || kids[i].matches(PANEL_SELECTOR)) structural += 1;
+      if (isStructural(kids[i]) || separateRegion(kids[i]) || kids[i].matches(PANEL_SELECTOR) || wrapsStructural(kids[i], 0, false)) structural += 1;
     }
     if (!usable) return false;
 
@@ -3253,7 +3336,7 @@
     if (side !== 'before' && side !== 'after') {
       var boundary = null;
       while (cur && cur !== unit.el && cur.nodeType === 1) {
-        if (strongBoundary(unit, cur, base, false)) boundary = cur;
+        if (strongBoundary(unit, cur, base, false) && !styleBoundaryIsWhole(unit, cur)) boundary = cur;
         cur = cur.parentNode;
       }
       if (!boundary || styleBoundaryIsWhole(unit, boundary) || !boundary.parentNode) return slot;
@@ -3486,10 +3569,44 @@
     return marks.order || [];
   }
 
-  // 有限的“原链接节点重排”：只处理同一父元素下的普通正文链接。非链接原子（文献引用 / notranslate 等）
-  // 把段落里的链接隔成几段，链接只能在自己那一段里换序，不能越过非链接原子；常见结构：
-  // p 里「链接 [5] 链接 链接 [6] 链接」，译文把中间两个链接对调。链接仍是原来的 DOM 节点，只改变同一父级内的
-  // childNodes 顺序；事件、href、title、id 都不重建。没有换序的段不移动节点。其他结构继续走安全失败，不能猜。
+  // 允许随单个普通链接一起整体移动的纯行内包装标签（如维基的 <i><a>Vulpes</a></i>、<b><i><a>…</a></i></b>）。
+  var REORDER_WRAP_TAGS = {
+    I: 1, EM: 1, B: 1, STRONG: 1, SPAN: 1, SMALL: 1, CITE: 1, DFN: 1, ABBR: 1,
+    U: 1, S: 1, STRIKE: 1, DEL: 1, INS: 1, MARK: 1, CODE: 1, Q: 1, KBD: 1, SAMP: 1, VAR: 1, BDI: 1, BDO: 1
+  };
+
+  // 查找普通链接在 root 下的可移动直接子节点：
+  // - 链接本身就是 root 的直接子节点 → 返回链接本身；
+  // - 链接被 i/em/b/strong 等行内标签单层或多层包裹，且每一层只包着这一个链接、没有其他非空文字或兄弟元素 → 返回最外层包装。
+  // 同一个斜体里含多个链接或其他文字时返回 null（保持原文，不猜测）。
+  function movableLinkNode(el, root) {
+    if (!el || tagOf(el) !== 'A' || !root) return null;
+    if (el.isContentEditable) return null;
+    if (el.querySelector && el.querySelector('a,button,input,textarea,select,[contenteditable]')) return null;
+    var cur = el;
+    for (var depth = 0; depth <= 4; depth += 1) {
+      if (cur.parentNode === root) return cur;
+      var p = cur.parentNode;
+      if (!p || p.nodeType !== 1 || p === root) return null;
+      if (!REORDER_WRAP_TAGS[tagOf(p)]) return null;
+      if (p.isContentEditable || (p.hasAttribute && p.hasAttribute('contenteditable'))) return null;
+      if (isStructural(p) || (p.matches && p.matches(CONTROL_SELECTOR))) return null;
+      if (isProtectedEl(p) || isCitationEl(p) || isMentionEl(p) || isXrefEl(p)) return null;
+      for (var ci = 0; ci < p.childNodes.length; ci += 1) {
+        var child = p.childNodes[ci];
+        if (child === cur) continue;
+        if (child.nodeType === 3 && !/\S/.test(child.nodeValue || '')) continue;
+        return null;
+      }
+      cur = p;
+    }
+    return null;
+  }
+
+  // 有限的“原链接节点重排”：只处理同一父元素下的普通正文链接（含只包着单个链接的 i/em/b/strong 等行内包装）。
+  // 非链接原子（文献引用 / notranslate 等）把段落里的链接隔成几段，链接只能在自己那一段里换序，不能越过非链接原子；
+  // 链接及其单链包装仍是原来的 DOM 节点，只改变同一父级内的 childNodes 顺序；事件、href、title、id 都不重建。
+  // 没有换序的段不移动节点。其他结构继续走安全失败，不能猜。
   function reorderPlan(unit, marks, order, area, multi) {
     if (multi || area !== 'content' || !unit.inlineResult || !unit.keep || unit.keep.length < 2) return null;
     if (unit.el && unit.el.isContentEditable) return null;
@@ -3543,6 +3660,7 @@
     }
     var moved = [];
     var boundaryOf = [];
+    var nodeOf = [];
     for (var s = 0; s < segments.length; s += 1) {
       var source = segments[s].links;
       var target = targets[s];
@@ -3550,24 +3668,35 @@
       var same = true;
       for (i = 0; i < source.length; i += 1) if (source[i] !== target[i]) { same = false; break; }
       if (same) continue;
+      var segNodes = [];
       for (i = 0; i < source.length; i += 1) {
-        var el = keep[source[i]].el;
-        if (!el || tagOf(el) !== 'A' || el.parentNode !== unit.el) return null;
-        if (el.isContentEditable) return null;
-        if (el.querySelector && el.querySelector('a,button,input,textarea,select,[contenteditable]')) return null;
+        var movable = movableLinkNode(keep[source[i]].el, unit.el);
+        if (!movable || segNodes.indexOf(movable) >= 0) return null;
+        segNodes.push(movable);
+        nodeOf[source[i]] = movable;
       }
-      // 这一段后面的非链接原子是稳定边界。没有后缀原子时，以源里这段最后一个链接原来的下一个兄弟为边界，
+      // 这一段后面的非链接原子（或其所在顶层包装，如 <sup><a>[1]</a></sup>）是稳定边界。
+      // 没有后缀原子时，以源里这段最后一个链接（或其包装）原来的下一个兄弟为边界，
       // 不能追加到父级末尾：共享 <br><br> 容器的末尾在后面段落之后，整段 <p> 末尾的 <br> / 图标也会被挪到链接前面。
-      var boundary = segments[s].next >= 0 ? keep[segments[s].next].el : keep[source[source.length - 1]].el.nextSibling;
-      if (segments[s].next >= 0 && !boundary) return null;
-      if (boundary && boundary.parentNode !== unit.el) return null;
+      var boundary = null;
+      if (segments[s].next >= 0) {
+        var nextAtom = keep[segments[s].next].el;
+        boundary = nextAtom ? topChild(unit.el, nextAtom) : null;
+        if (!boundary || boundary.parentNode !== unit.el) return null;
+        for (i = 0; i < segNodes.length; i += 1) {
+          if (boundary === segNodes[i] || boundary.contains(segNodes[i]) || !(segNodes[i].compareDocumentPosition(boundary) & 4)) return null;
+        }
+      } else {
+        boundary = nodeOf[source[source.length - 1]].nextSibling;
+        if (boundary && boundary.parentNode !== unit.el) return null;
+      }
       for (i = 0; i < target.length; i += 1) {
         moved.push(target[i]);
         boundaryOf[target[i]] = boundary;
       }
     }
     if (!moved.length) return null;
-    return { links: moved, boundaryOf: boundaryOf };
+    return { links: moved, boundaryOf: boundaryOf, nodeOf: nodeOf };
   }
 
   // 一行里各原子的落点（行内偏移，按页面顺序单调不减）。
@@ -3689,7 +3818,10 @@
           if (memo) memo.set(p, special);
         }
       }
-      if (tag === 'A' || tag === 'SUP' || tag === 'SUB' ||
+      // 整个单元的可译正文都在同一个 <a> 里（如 <h2><a href="...">Releases <span>262</span></a></h2>）：
+      // 不能爬出这个 <a>，否则仅译文写入会把译文写到链接外面、把原链接清空。
+      var wholeLink = tag === 'A' && keepIndexOf(unit, p) < 0 && styleBoundaryIsWhole(unit, p);
+      if ((tag === 'A' && !wholeLink) || tag === 'SUP' || tag === 'SUB' ||
           special) cur = p;
     }
     return { parent: cur.parentNode, before: after ? cur.nextSibling : cur };
@@ -3823,7 +3955,8 @@
     var seq = [];
     if (reorder) {
       order.forEach(function (index) {
-        seq.push({ node: keep[index].el, pos: at[index], keep: index, cite: keep[index].kind === 'cite' });
+        var node = (reorder.nodeOf && reorder.nodeOf[index]) || keep[index].el;
+        seq.push({ node: node, pos: at[index], keep: index, cite: keep[index].kind === 'cite' });
       });
     } else {
       for (l = 0; l < groups.length || l < 1; l += 1) {
@@ -3861,7 +3994,7 @@
     var saved = [];
     if (reorder) {
       order.forEach(function (index) {
-        if (reorder.links.indexOf(index) >= 0) moveNode(keep[index].el, unit.el, reorder.boundaryOf[index] || null, ops);
+        if (reorder.links.indexOf(index) >= 0) moveNode((reorder.nodeOf && reorder.nodeOf[index]) || keep[index].el, unit.el, reorder.boundaryOf[index] || null, ops);
       });
     }
     // 先计划、再写入。多个原子共享同一包装时，固定的 before 让外移后的文字仍按页面顺序追加。
@@ -4695,6 +4828,7 @@
       var cs = styleOf(el);
       if (cs) {
         if (cs.display === 'none') return 'display:none';
+        if (cs.visuallyHidden) return 'visually-hidden';
       }
       return '';
     }

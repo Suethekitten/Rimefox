@@ -58,16 +58,29 @@ test('valid marked responses preserve string arrays, disable model align and are
   assert.equal(cache.get(key(source)), first.results[0]);
 });
 
-test('structural model failures do not trigger retries or cache writes and preserve unrelated rows', async () => {
+test('partial f omission degrades to plain text with zero extra requests, while broken k retries once and fails safely', async () => {
+  // 1) 只有 <f2> 缺失且无 <kN> 损坏：本地剥离全部 <fN> 降级为普通译文，0 额外请求、不写缓存
   calls = [];
-  const sources = ['A <f1>bold</f1> <f2>other</f2> failed', 'A <f1>word</f1> passed'];
-  respond = () => ['<f1>粗</f1>', '<f1>文字</f1>通过'];
-  const result = await send(sources);
+  const plainSources = ['A <f1>bold</f1> <f2>other</f2> degraded', 'A <f1>word</f1> passed'];
+  respond = () => ['<f1>粗</f1>及其他', '<f1>文字</f1>通过'];
+  const degraded = await send(plainSources);
+  assert.deepEqual(degraded.results, ['粗及其他', '<f1>文字</f1>通过']);
+  assert.deepEqual(degraded.inlineErrors, [null, null]);
+  assert.equal(calls.length, 1, '纯 <fN> 降级不增加请求');
+  assert.equal(cache.get(key(plainSources[0])), undefined, '降级结果不进缓存');
+  assert.equal(cache.get(key(plainSources[1])), degraded.results[1]);
+
+  // 2) <kN> 缺失：不能降级，只补译出错的单段最多 1 次；连续失败后停止、不写缓存、保留同批其它段
+  calls = [];
+  const kSources = ['A <k1>atom</k1> <f1>bold</f1> failed', 'A <f1>word</f1> passed-k'];
+  respond = (inputs) => inputs.length === 1 ? ['<f1>粗</f1>'] : ['<f1>粗</f1>', '<f1>文字</f1>通过'];
+  const result = await send(kSources);
   assert.deepEqual(result.results, [null, '<f1>文字</f1>通过']);
   assert.deepEqual(result.inlineErrors, ['missing-marker', null]);
-  assert.equal(calls.length, 1);
-  assert.equal(cache.get(key(sources[0])), undefined);
-  assert.equal(cache.get(key(sources[1])), result.results[1]);
+  assert.equal(calls.length, 2, '首次批量 + 仅出错单段补译 1 次');
+  assert.deepEqual(calls[1].inputs, [kSources[0]]);
+  assert.equal(cache.get(key(kSources[0])), undefined);
+  assert.equal(cache.get(key(kSources[1])), result.results[1]);
 });
 
 test('bad cached structures are deleted selectively and plain legacy identity stays separate', async () => {
@@ -111,7 +124,7 @@ test('inflight deduplication propagates structural reasons to every waiter', asy
   calls = [];
   let release;
   hold = new Promise(resolve => { release = resolve; });
-  const source = 'A <f1>bold</f1> <f2>other</f2> inflight';
+  const source = 'A <k1>atom</k1> <f1>bold</f1> inflight';
   respond = () => ['<f1>粗</f1>'];
   const first = send([source]);
   for (let i = 0; i < 100 && !calls.length; i += 1) await new Promise(resolve => setTimeout(resolve, 2));
@@ -120,7 +133,7 @@ test('inflight deduplication propagates structural reasons to every waiter', asy
   release();
   hold = null;
   const results = await Promise.all([first, second]);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2, '首次 + 最多 1 次单段补译，两个等待方共享同一在途结果');
   for (const result of results) {
     assert.deepEqual(result.results, [null]);
     assert.deepEqual(result.inlineErrors, ['missing-marker']);
@@ -243,7 +256,7 @@ test('input noCache mode never persists a structurally valid marked response', a
   assert.equal(calls.length, 2);
 });
 
-test('invented HTML and malformed protocol debris never enter the cache or retry the model', async () => {
+test('invented HTML and malformed protocol debris never enter the cache and stop after at most one single-item retry', async () => {
   for (const debris of ['<b>粗体</b>', '<script>alert(1)</script>', '<fABC>', '<k>', '&lt;fABC']) {
     calls = [];
     const source = 'Do not invent <f1>markup</f1> ' + encodeURIComponent(debris);
@@ -251,9 +264,18 @@ test('invented HTML and malformed protocol debris never enter the cache or retry
     const result = await send([source]);
     assert.equal(result.results[0], null, debris);
     assert.equal(result.inlineErrors[0], 'markup-leak', debris);
-    assert.equal(calls.length, 1, debris);
+    assert.equal(calls.length, 2, debris + '：最多补译 1 次后停止');
     assert.equal(cache.get(key(source)), undefined, debris);
   }
+  // 首次多写了 <b>，单段补译一次成功恢复
+  calls = [];
+  let n = 0;
+  const recoverSrc = 'Recover from invented <b> <f1>markup</f1> once';
+  respond = () => (++n === 1 ? ['<b>多写的</b><f1>标记</f1>'] : ['恢复后的<f1>标记</f1>']);
+  const recovered = await send([recoverSrc]);
+  assert.equal(recovered.results[0], '恢复后的<f1>标记</f1>');
+  assert.equal(recovered.inlineErrors[0], null);
+  assert.equal(calls.length, 2);
 });
 
 test('user terms and notes match across f boundaries while the API still receives original wire markers', async () => {

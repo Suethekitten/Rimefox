@@ -208,7 +208,9 @@ try {
     record.screenshot = await screenshot(session, scenario.name);
     record.requests = requests.length - record.startRequest;
     const parts = responseParts(record);
-    check(scenario.name + ':recorded-response-used', parts.length === Object.keys(replies).length, parts.map((part) => part.text.slice(0, 50)));
+    // RF-07 第 2 步：invalid-inline（如缺失 <kN>）仅对出错单段补译 1 次后停止，故命中录制回包 2 次。
+    const expectedParts = scenario.fail === 'invalid-inline' ? Object.keys(replies).length * 2 : Object.keys(replies).length;
+    check(scenario.name + ':recorded-response-used', parts.length === expectedParts, parts.map((part) => part.text.slice(0, 50)));
     check(scenario.name + ':original-link-identity-and-attributes', record.initial.originalLinks.every((a, i) => a.same && a.connected && JSON.stringify(a.attrs) === JSON.stringify(before.sourceAttrs[i])));
     if (scenario.fail) {
       check(scenario.name + ':explicit-render-failure', record.status.renderFailed === 1 && String(record.status.lastRenderError || '').includes(scenario.fail), record.status);

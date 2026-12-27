@@ -167,7 +167,7 @@ await t('新回包残留 JSON 包装：这一条按失败（null）处理、不�
   assert.equal(res.results[1], 'World.');
   reply = (texts) => JSON.stringify(texts.map(() => 'Hello.'));
   const again = await translate(['你好〔3〕']);
-  assert.equal(calls.length, 2, '失败的那条没进缓存，下次重新请求');
+  assert.equal(calls.length, 3, '首次批量 + 失败单段补译 1 次 + 没进缓存后的下次重新请求');
   assert.equal(again.results[0], 'Hello.');
 });
 
@@ -552,11 +552,11 @@ await t('新回包：英文目标却回整段中文 → 拒绝注入，不写缓
   assert.equal(first.results[0], null, '目标语言不符不能当成功译文');
   assert.equal(first.outputErrors[0], 'wrong-language');
   assert.equal(first.alignments[0], null, '目标语言明显不符时不写对齐旁路');
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2, '首次失败后最多补译该单段 1 次');
 
   calls = [];
   const second = await send({ type: 'translate', texts: [src], target: 'en' });
-  assert.equal(calls.length, 1, '坏结果没有进缓存，下次必须重新请求');
+  assert.equal(calls.length, 2, '坏结果没有进缓存，下次必须重新请求（含最多 1 次单段补译）');
   assert.equal(second.cached || 0, 0);
   assert.equal(second.results[0], null);
 });
@@ -569,11 +569,11 @@ await t('新回包：中文目标却回整段英文 → 拒绝注入，不写缓
   assert.equal(first.results[0], null, '目标语言不符不能当成功译文');
   assert.equal(first.outputErrors[0], 'wrong-language');
   assert.equal(first.alignments[0], null, '目标语言明显不符时不写对齐旁路');
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2, '首次失败后最多补译该单段 1 次');
 
   calls = [];
   const second = await send({ type: 'translate', texts: [src], target: 'zh-CN' });
-  assert.equal(calls.length, 1, '坏结果没有进缓存，下次必须重新请求');
+  assert.equal(calls.length, 2, '坏结果没有进缓存，下次必须重新请求（含最多 1 次单段补译）');
   assert.equal(second.cached || 0, 0);
   assert.equal(second.results[0], null);
 });
@@ -812,12 +812,12 @@ await t('自定义语言代码 en-GB：模型回整段中文拒绝注入、不�
   const src = 'A custom English pipeline paragraph.';
   calls = [];
   const first = await send({ type: 'translate', texts: [src], target: custom.id });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2, '首次失败后最多补译该单段 1 次');
   assert.equal(first.results[0], null, '语言不符不能显示为成功译文');
   assert.equal(first.outputErrors[0], 'wrong-language');
   calls = [];
   const second = await send({ type: 'translate', texts: [src], target: custom.id });
-  assert.equal(calls.length, 1, '语言明显不符的译文不能写缓存');
+  assert.equal(calls.length, 2, '语言明显不符的译文不能写缓存');
   assert.equal(second.cached || 0, 0);
   reply = (texts) => JSON.stringify(texts.map((one) => 'T:' + one));
   await setConfig({ customLanguages: [], targetLang: 'en' });

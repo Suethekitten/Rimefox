@@ -2488,7 +2488,7 @@
       ]);
       if (r !== true) return '收集：' + r;
       units.forEach(function (u) {
-        if (!DT.inject(u, '译·' + u.text, 'zh-CN')) throw new Error('注入失败：' + u.text);
+        if (!DT.inject(u, '译·' + DT.wireText(u), 'zh-CN')) throw new Error('注入失败：' + u.text);
       });
       var place = ['#fx-nested-li', '#fx-main'].map(function (sel) {
         var target = box.querySelector(sel + ' > [data-dt-target]');
@@ -2538,7 +2538,7 @@
       ]);
       if (r !== true) return '收集：' + r;
       units.forEach(function (u) {
-        if (!DT.inject(u, '译·' + u.text, 'zh-CN')) throw new Error('注入失败：' + u.text);
+        if (!DT.inject(u, '译·' + DT.wireText(u), 'zh-CN')) throw new Error('注入失败：' + u.text);
       });
       var first = post.querySelector(':scope > [data-dt-target]');
       if (!first || !first.nextElementSibling || first.nextElementSibling.tagName !== 'BLOCKQUOTE') return '第一段译文没插在引用块之前';
@@ -5249,6 +5249,280 @@
     } finally {
       DT.setSiteRule(null);
       root.remove();
+    }
+  });
+
+  check('RF-03：含标题子块的混合段落（hist/blog2）与并排双链接（row）都给普通链接加标记，仅译文原地翻译并可还原；ctl/blog/row2 不退化', function () {
+    var box = document.createElement('div');
+    box.innerHTML =
+      '<p id="rf03-ctl">From: Llion Jones [<a href="#email-ctl">view email</a>]</p>' +
+      '<div id="rf03-hist"><h2>Submission history</h2>From: Llion Jones [<a href="#email-hist">view email</a>]</div>' +
+      '<p id="rf03-blog">(<a href="#what-blog">what is this?</a>)</p>' +
+      '<div id="rf03-blog2"><h3>Trackbacks</h3>(<a href="#what-blog2">what is this?</a>)</div>' +
+      '<div id="rf03-row"><a href="#commit">chat: fix spacing and icon alignment</a> <a href="#pr">(#12345)</a></div>' +
+      '<div id="rf03-row2"><a href="#a1">Alpha link</a> <a href="#a2">Beta link</a> <a href="#a3">Gamma link</a></div>';
+    document.body.appendChild(box);
+    DT.state.mode = 'translation';
+    try {
+      var cases = [
+        ['#rf03-ctl', '来自：Llion Jones [<k1><f1>查看邮箱</f1></k1>]', ['#email-ctl'], ['查看邮箱']],
+        ['#rf03-hist', '来自：Llion Jones [<k1><f1>查看邮箱</f1></k1>]', ['#email-hist'], ['查看邮箱']],
+        ['#rf03-blog', '（<k1><f1>这是什么？</f1></k1>）', ['#what-blog'], ['这是什么？']],
+        ['#rf03-blog2', '（<k1><f1>这是什么？</f1></k1>）', ['#what-blog2'], ['这是什么？']],
+        ['#rf03-row', '<k1><f1>聊天：修复间距和图标对齐</f1></k1> <k2><f2>(#12345)</f2></k2>', ['#commit', '#pr'], ['聊天：修复间距和图标对齐', '(#12345)']]
+      ];
+      for (var i = 0; i < cases.length; i += 1) {
+        var sel = cases[i][0];
+        var zh = cases[i][1];
+        var hrefs = cases[i][2];
+        var labels = cases[i][3];
+        var host = box.querySelector(sel);
+        var before = host.innerHTML;
+        var origLinks = Array.prototype.slice.call(host.querySelectorAll('a'));
+        var clicked = 0;
+        origLinks[0].addEventListener('click', function (e) { e.preventDefault(); clicked += 1; });
+        var units = DT.collect(host);
+        var targetUnit = units.filter(function (u) { return u.el === host; })[0];
+        if (!targetUnit) return sel + '：未收集到宿主单元';
+        if (!targetUnit.keep || targetUnit.keep.length !== hrefs.length) return sel + '：链接未加标记 ' + JSON.stringify(targetUnit.wire);
+        if (targetUnit.inlineProtocol !== 'v1') return sel + '：未启用行内协议';
+        if (!DT.inject(targetUnit, zh, 'zh-CN')) return sel + '：inject 失败 ' + JSON.stringify(targetUnit.injectResult);
+        var nowLinks = Array.prototype.slice.call(host.querySelectorAll('a'));
+        if (nowLinks.length !== origLinks.length || nowLinks.some(function (a, k) { return a !== origLinks[k]; })) return sel + '：链接节点身份改变';
+        for (var k = 0; k < hrefs.length; k += 1) {
+          if (nowLinks[k].getAttribute('href') !== hrefs[k]) return sel + '：href 丢失';
+          if (DT.normalizeText(nowLinks[k].textContent) !== labels[k]) return sel + '：链接文字不对 ' + nowLinks[k].textContent;
+        }
+        nowLinks[0].click();
+        if (clicked !== 1) return sel + '：点击事件失效';
+        DT.restore();
+        if (host.innerHTML !== before) return sel + '：还原不一致 ' + host.innerHTML;
+      }
+      // row2：并排三个链接仍拆成三段
+      var row2Units = DT.collect(box.querySelector('#rf03-row2'));
+      if (row2Units.length !== 3) return 'row2 应拆成 3 段，实际 ' + row2Units.length;
+      return true;
+    } finally {
+      DT.restore();
+      box.remove();
+    }
+  });
+
+  check('RF-02：斜体/加粗包装的单个链接（<i><a>Vulpes</a></i>）随语序整体换位且保留斜体与点击；引用边界正确；斜体内有多个链接或其他文字仍保留原文', function () {
+    var box = document.createElement('div');
+    box.innerHTML =
+      '<p id="rf02-flat">Twelve species belong to the <a href="#mono">monophyletic</a> group of genus <a href="#vulpes">Vulpes</a>.</p>' +
+      '<p id="rf02-wikiI">Twelve species belong to the <a href="#mono">monophyletic</a> group of genus <i><a href="#vulpes">Vulpes</a></i>.</p>' +
+      '<p id="rf02-cite">Twelve species belong to the <a href="#mono">monophyletic</a> group of genus <i><a href="#vulpes">Vulpes</a></i>.<span><sup><a role="doc-biblioref" href="#rf02-ref1">1</a></sup></span> See also <a href="#canis">Canis</a>.</p>' +
+      '<p id="rf02-unsafe-text">Twelve species belong to the <a href="#mono">monophyletic</a> group of <i>genus <a href="#vulpes">Vulpes</a></i>.</p>' +
+      '<p id="rf02-unsafe-multi">Twelve species belong to <i>the <a href="#mono">monophyletic</a> <a href="#vulpes">Vulpes</a></i> group.</p>' +
+      '<div id="rf02-ref1" class="citations">Reference 1.</div>';
+    document.body.appendChild(box);
+    DT.state.mode = 'translation';
+    try {
+      // 1) wikiFlat 与 wikiI 都成功重排
+      var swapZh = '十二个物种属于<k2><f2>狐属</f2></k2>的<k1><f1>单系</f1></k1>群。';
+      ['#rf02-flat', '#rf02-wikiI'].forEach(function (sel) {
+        var p = box.querySelector(sel);
+        var before = p.innerHTML;
+        var a1 = p.querySelector('a[href="#mono"]');
+        var a2 = p.querySelector('a[href="#vulpes"]');
+        var italic = p.querySelector('i');
+        var clicks = 0;
+        a2.addEventListener('click', function (e) { e.preventDefault(); clicks += 1; });
+        var u = DT.collect(p)[0];
+        if (!u || !DT.inject(u, swapZh, 'zh-CN')) throw new Error(sel + ' 注入失败：' + JSON.stringify(u && u.injectResult));
+        if (u.citeMode !== 'reordered') throw new Error(sel + ' citeMode 应为 reordered，实际 ' + u.citeMode);
+        if (DT.normalizeText(p.textContent) !== '十二个物种属于狐属的单系群。') throw new Error(sel + ' 文本不对：' + p.textContent);
+        if (p.querySelector('a[href="#vulpes"]') !== a2 || p.querySelector('a[href="#mono"]') !== a1) throw new Error(sel + ' 链接节点被替换');
+        if (italic && (!p.contains(italic) || !italic.contains(a2))) throw new Error(sel + ' 斜体包装丢失');
+        if (italic && DT.normalizeText(italic.textContent) !== '狐属') throw new Error(sel + ' 正文污染了斜体：' + italic.textContent);
+        a2.click();
+        if (clicks !== 1) throw new Error(sel + ' 点击事件丢失');
+        DT.restore();
+        if (p.innerHTML !== before) throw new Error(sel + ' 还原不一致：' + p.innerHTML);
+      });
+
+      // 2) 带嵌套边界引用（<span><sup><a>1</a></sup></span>）：换序的链接仍在引用前面，引用仍在正确句子后
+      var pc = box.querySelector('#rf02-cite');
+      var beforeCite = pc.innerHTML;
+      var uc = DT.collect(pc)[0];
+      var citeZh = '十二个物种属于<k2><f2>狐属</f2></k2>的<k1><f1>单系</f1></k1>群。<k3>1</k3>另见<k4><f3>犬属</f3></k4>。';
+      if (!uc || !DT.inject(uc, citeZh, 'zh-CN')) return 'rf02-cite 失败：' + JSON.stringify(uc && uc.injectResult);
+      if (uc.citeMode !== 'reordered') return 'rf02-cite 应为 reordered：' + uc.citeMode;
+      if (DT.normalizeText(pc.textContent) !== '十二个物种属于狐属的单系群。1另见犬属。') return 'rf02-cite 文本不对：' + pc.textContent;
+      DT.restore();
+      if (pc.innerHTML !== beforeCite) return 'rf02-cite 还原不一致';
+
+      // 3) 不安全结构（斜体内含其他文字或多个链接）：仍保留原文，报 unsupported-inline-order
+      ['#rf02-unsafe-text', '#rf02-unsafe-multi'].forEach(function (sel) {
+        var p = box.querySelector(sel);
+        var before = p.innerHTML;
+        var u = DT.collect(p)[0];
+        if (!u) throw new Error(sel + ' 未收集到单元');
+        if (DT.inject(u, swapZh, 'zh-CN')) throw new Error(sel + ' 不安全结构不应强行换序');
+        if (!u.injectResult || u.injectResult.code !== 'unsupported-inline-order') throw new Error(sel + ' 应报 unsupported-inline-order：' + JSON.stringify(u.injectResult));
+        if (p.innerHTML !== before) throw new Error(sel + ' 失败后应完整保留原文');
+      });
+      return true;
+    } finally {
+      DT.restore();
+      box.remove();
+    }
+  });
+
+  check('RF-04：display:contents 链接卡片（cardC）与 BBC display:inline 包裹网格卡片（dundee）都拆成 4 段，正文里的 contents 行内包装不拆句', function () {
+    var box = document.createElement('div');
+    box.innerHTML =
+      '<div id="rf04-cardB"><a href="#news1" style="display:block"><img src="" alt="" width="200" height="100"><h2>Headline one</h2><p>Short summary text here.</p><div style="display:flex"><span>2 hrs ago</span><span>World</span></div></a></div>' +
+      '<div id="rf04-cardC"><a href="#news2" style="display:contents"><img src="" alt="" width="200" height="100"><h2>Headline two</h2><p>Short summary text here.</p><div style="display:flex"><span>3 hrs ago</span><span>Europe</span></div></a></div>' +
+      '<div id="rf04-bbc"><div style="display:block"><a href="#news3" style="display:inline"><div style="display:grid"><div><img src="" alt="" width="200" height="100"></div><div style="display:grid"><div><div><h2>Headline three</h2></div></div><p>BBC summary paragraph.</p><div style="display:flex"><span style="display:block">4 hrs ago</span><div></div><span style="display:block">Asia</span></div></div></div></a></div></div>' +
+      '<p id="rf04-prose">Hello <span style="display:contents">beautiful <em>world</em></span> today.</p>' +
+      '<div id="rf04-inline-only"><span style="display:contents">Single sentence with <em>emphasis</em> inside.</span></div>';
+    document.body.appendChild(box);
+    DT.state.mode = 'translation';
+    try {
+      var uB = DT.collect(box.querySelector('#rf04-cardB'));
+      var uC = DT.collect(box.querySelector('#rf04-cardC'));
+      var uBbc = DT.collect(box.querySelector('#rf04-bbc'));
+      if (uB.length !== 4) return 'cardB 应为 4 段，实际 ' + uB.length;
+      if (uC.length !== 4) return 'cardC 应与 cardB 一样拆成 4 段，实际 ' + uC.length + '：' + JSON.stringify(texts(uC));
+      if (uBbc.length !== 4) return 'BBC inline-a 卡片应拆成 4 段，实际 ' + uBbc.length + '：' + JSON.stringify(texts(uBbc));
+      var rC = eq(texts(uC), ['Headline two', 'Short summary text here.', '3 hrs ago', 'Europe']);
+      if (rC !== true) return 'cardC 文本：' + rC;
+      var rBbc = eq(texts(uBbc), ['Headline three', 'BBC summary paragraph.', '4 hrs ago', 'Asia']);
+      if (rBbc !== true) return 'BBC 文本：' + rBbc;
+      // 正文里的 display:contents 行内元素不拆碎句子
+      var uProse = DT.collect(box.querySelector('#rf04-prose'));
+      if (uProse.length !== 1 || uProse[0].text !== 'Hello beautiful world today.') return 'prose 被拆碎：' + JSON.stringify(texts(uProse));
+      var uInline = DT.collect(box.querySelector('#rf04-inline-only'));
+      if (uInline.length !== 1 || uInline[0].text !== 'Single sentence with emphasis inside.') return 'inline-only 被拆碎：' + JSON.stringify(texts(uInline));
+      return true;
+    } finally {
+      DT.restore();
+      box.remove();
+    }
+  });
+
+  check('RF-05：视觉隐藏的读屏辅助文字（clip-path / clip / overflow）跳过收集并留在原元素内，不重复显示数字；opacity:0 / visibility:hidden 下拉菜单照常收集', function () {
+    var box = document.createElement('div');
+    box.innerHTML =
+      '<h2 id="rf05-rel"><span><a href="#rel"><span>Releases</span></a> <span aria-hidden="true" style="font-size:12px;background:#eee">262</span><span id="rf05-sr1" style="position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden"> (262)</span></span></h2>' +
+      '<h2 id="rf05-dep"><span><a href="#dep"><span>Deployments</span></a> <span aria-hidden="true" style="font-size:12px;background:#eee">500+</span><span id="rf05-sr2" style="position:absolute;width:1px;height:1px;clip:rect(0,0,0,0);overflow:hidden"> (500+)</span></span></h2>' +
+      '<h2 id="rf05-con"><span><a href="#con"><span>Contributors</span></a> <span aria-hidden="true" style="font-size:12px;background:#eee">2,683</span><span id="rf05-sr3" style="position:absolute;width:1px;height:1px;clip-path:inset(0px 100% 100% 0px);overflow:hidden"> (2,683)</span></span></h2>' +
+      '<div id="rf05-menu-op" style="position:absolute;width:200px;height:80px;opacity:0"><a href="#m1">Dropdown item one</a></div>' +
+      '<div id="rf05-menu-vis" style="position:absolute;width:200px;height:80px;visibility:hidden"><a href="#m2">Dropdown item two</a></div>';
+    document.body.appendChild(box);
+    DT.state.mode = 'translation';
+    try {
+      var hRel = box.querySelector('#rf05-rel');
+      var hDep = box.querySelector('#rf05-dep');
+      var hCon = box.querySelector('#rf05-con');
+      var beforeRel = hRel.innerHTML;
+      var uRel = DT.collect(hRel)[0];
+      var uDep = DT.collect(hDep)[0];
+      var uCon = DT.collect(hCon)[0];
+      if (!uRel || uRel.text !== 'Releases 262') return 'Releases 不应包含 (262)：' + JSON.stringify(uRel && uRel.text);
+      if (!uDep || uDep.text !== 'Deployments 500+') return 'Deployments 不应包含 (500+)：' + JSON.stringify(uDep && uDep.text);
+      if (!uCon || uCon.text !== 'Contributors 2,683') return 'Contributors 不应包含 (2,683)：' + JSON.stringify(uCon && uCon.text);
+      var zhRel = uRel.wire.replace('Releases', '发布版本');
+      if (!DT.inject(uRel, zhRel, 'zh-CN')) return 'Releases 注入失败：' + JSON.stringify(uRel.injectResult);
+      // 读屏文字原样留在原元素内
+      var sr1 = box.querySelector('#rf05-sr1');
+      if (!sr1 || sr1.textContent.trim() !== '(262)') return '读屏文字应保留在原元素内：' + (sr1 && sr1.textContent);
+      // 可见文字里只出现一次 262（不重复成 262(262)），且链接文字在 <a> 内、数字样式保留
+      var visibleRel = DT.normalizeText((DT.targetMapOf(uRel) || {}).text || '');
+      if (visibleRel !== '发布版本 262') return '可见标题应为「发布版本 262」，实际：' + visibleRel;
+      if (DT.normalizeText(hRel.querySelector('a').textContent) !== '发布版本') return '链接文字不在 <a> 内：' + hRel.querySelector('a').textContent;
+      var numFmt = hRel.querySelector('[data-dt-format]');
+      if (!numFmt || DT.normalizeText(numFmt.textContent) !== '262') return '数字样式壳丢失：' + hRel.innerHTML;
+      DT.restore();
+      if (hRel.innerHTML !== beforeRel) return '还原不一致';
+
+      // 下拉菜单（opacity:0 / visibility:hidden）照常收集翻译
+      var uOp = DT.collect(box.querySelector('#rf05-menu-op'));
+      var uVis = DT.collect(box.querySelector('#rf05-menu-vis'));
+      if (uOp.length !== 1 || uOp[0].text !== 'Dropdown item one') return 'opacity:0 下拉菜单被误跳过';
+      if (uVis.length !== 1 || uVis[0].text !== 'Dropdown item two') return 'visibility:hidden 下拉菜单被误跳过';
+      return true;
+    } finally {
+      DT.restore();
+      box.remove();
+    }
+  });
+
+  check('RF-05 顺带核实：整段被单个 <a> 包裹且含内部格式/保留原子时，仅译文（含省略 <fN> 降级）仍写入 <a> 内，不清空链接', function () {
+    var box = document.createElement('div');
+    box.innerHTML =
+      '<h2 id="rf05-gh-plain"><a id="rf05-gh-a1" href="#releases">Releases <span style="font-size:12px;background:#eee">262</span></a><span id="rf05-gh-sr" style="position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden"> (262)</span></h2>' +
+      '<h2 id="rf05-gh-fmt"><a id="rf05-gh-a2" href="#releases2">Releases <span style="font-size:12px;background:#eee">262</span></a></h2>' +
+      '<h2 id="rf05-gh-bold" style="font-weight:400"><a id="rf05-gh-a3" href="#post" style="font-weight:600"><strong>New</strong> feature released</a></h2>' +
+      '<h2 id="rf05-gh-br"><a id="rf05-gh-a4" href="#multi">Line <strong>one</strong><br>Line two</a></h2>' +
+      '<p id="rf05-gh-partial">Read <a id="rf05-gh-a5" href="#doc">docs</a> now.</p>';
+    document.body.appendChild(box);
+    DT.state.mode = 'translation';
+    try {
+      // 1) 离线 gh 结构 + 模型省略 <f1>：译文必须留在 <a> 内，链接不空，sr-only 完整
+      var h1 = box.querySelector('#rf05-gh-plain');
+      var before1 = h1.innerHTML;
+      var u1 = DT.collect(h1)[0];
+      if (!u1 || u1.text !== 'Releases 262') return 'gh-plain 收集不对：' + JSON.stringify(u1 && u1.text);
+      if (!DT.inject(u1, '发布版本 262', 'zh-CN')) return 'gh-plain 注入失败：' + JSON.stringify(u1.injectResult);
+      var a1 = box.querySelector('#rf05-gh-a1');
+      if (DT.normalizeText(a1.textContent) !== '发布版本 262') return '省略 <fN> 后译文跑出 <a>：a=' + JSON.stringify(a1.textContent) + ' h2=' + JSON.stringify(h1.innerHTML);
+      if (box.querySelector('#rf05-gh-sr').textContent.trim() !== '(262)') return 'gh-plain sr-only 被改动';
+      if (DT.normalizeText((DT.targetMapOf(u1) || {}).text || '') !== '发布版本 262') return 'gh-plain 整体可见文本不对';
+
+      // 2) 离线 gh 结构 + 模型保留 <f1>：文本和格式壳都留在 <a> 内
+      var h2 = box.querySelector('#rf05-gh-fmt');
+      var before2 = h2.innerHTML;
+      var u2 = DT.collect(h2)[0];
+      if (!u2) return 'gh-fmt 未收集';
+      if (!DT.inject(u2, DT.wireText(u2).replace('Releases', '发布版本'), 'zh-CN')) return 'gh-fmt 注入失败：' + JSON.stringify(u2.injectResult);
+      var a2 = box.querySelector('#rf05-gh-a2');
+      if (DT.normalizeText(a2.textContent) !== '发布版本 262') return '保留 <fN> 后译文跑出 <a>：' + JSON.stringify(a2.innerHTML);
+      if (!a2.querySelector('[data-dt-format]')) return '格式壳应留在 <a> 内：' + h2.innerHTML;
+
+      // 3) 粗体 whole-unit <a> 包裹局部 <strong> + 省略 <f1>：译文逃出 <strong> 但停在 <a> 内
+      var h3 = box.querySelector('#rf05-gh-bold');
+      var before3 = h3.innerHTML;
+      var u3 = DT.collect(h3)[0];
+      if (!u3) return 'gh-bold 未收集';
+      if (!DT.inject(u3, '新功能已发布', 'zh-CN')) return 'gh-bold 注入失败：' + JSON.stringify(u3.injectResult);
+      var a3 = box.querySelector('#rf05-gh-a3');
+      if (DT.normalizeText(a3.textContent) !== '新功能已发布') return 'gh-bold 译文跑出 <a>：' + h3.innerHTML;
+      if (a3.querySelector('strong').textContent) return 'gh-bold 译文不应写进局部 <strong>：' + a3.innerHTML;
+
+      // 4) whole-unit <a> 内含 <br> 换行和格式壳：两行译文都在 <a> 内，换行前后均留在链接里
+      var p4 = box.querySelector('#rf05-gh-br');
+      var before4 = p4.innerHTML;
+      var u4 = DT.collect(p4)[0];
+      if (!u4) return 'gh-br 未收集';
+      if (!DT.inject(u4, '第一行一\n第二行二', 'zh-CN')) return 'gh-br 注入失败：' + JSON.stringify(u4.injectResult);
+      var a4 = box.querySelector('#rf05-gh-a4');
+      if (DT.normalizeText(a4.textContent) !== '第一行一第二行二' || !a4.querySelector('br')) return 'gh-br 两行译文跑出 <a>：' + p4.innerHTML;
+
+      // 5) 对照：普通段落里的局部 <a>，外部正文仍必须留在 <a> 外面
+      var p5 = box.querySelector('#rf05-gh-partial');
+      var before5 = p5.innerHTML;
+      var u5 = DT.collect(p5)[0];
+      if (!u5) return 'gh-partial 未收集';
+      if (!DT.inject(u5, DT.wireText(u5).replace('Read', '阅读').replace('docs', '文档').replace('now.', '现在。'), 'zh-CN')) return 'gh-partial 注入失败';
+      var a5 = box.querySelector('#rf05-gh-a5');
+      if (DT.normalizeText(a5.textContent) !== '文档') return '局部 <a> 吃进了外部正文：' + p5.innerHTML;
+      if (DT.normalizeText(p5.textContent) !== '阅读 文档 现在。') return '局部 <a> 整段译文不对：' + p5.textContent;
+
+      // 全部逐字还原
+      DT.restore();
+      if (h1.innerHTML !== before1) return 'gh-plain 还原不一致';
+      if (h2.innerHTML !== before2) return 'gh-fmt 还原不一致';
+      if (h3.innerHTML !== before3) return 'gh-bold 还原不一致';
+      if (p4.innerHTML !== before4) return 'gh-nt 还原不一致';
+      if (p5.innerHTML !== before5) return 'gh-partial 还原不一致';
+      return true;
+    } finally {
+      DT.restore();
+      box.remove();
     }
   });
 

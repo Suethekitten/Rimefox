@@ -6,7 +6,15 @@ import assert from 'node:assert/strict';
 
 import { makeArea } from './_fake-storage.mjs';
 import { getConfig } from '../lib/config.js';
-import { RETRY_POLICY, PAGE_BUDGET } from '../lib/retry.js';
+import {
+  RETRY_POLICY,
+  PAGE_BUDGET,
+  pageBudgetUrlKey,
+  createPageBudgetState,
+  syncPageBudgetUrl,
+  pageBudgetReserve,
+  pageBudgetSettle
+} from '../lib/retry.js';
 import { CHAT_DEADLINE_MS } from '../lib/provider.js';
 
 let pass = 0;
@@ -25,6 +33,7 @@ async function t(name, fn) {
 const localArea = makeArea({ clone: true });
 const sessionArea = makeArea({ clone: true });
 let listener = null;
+let tabRemovedListener = null;
 globalThis.chrome = {
   storage: { local: localArea, session: sessionArea, onChanged: { addListener() {} } },
   runtime: {
@@ -35,7 +44,7 @@ globalThis.chrome = {
     sendMessage: async () => ({ ok: true }),
     openOptionsPage() {}
   },
-  tabs: { onRemoved: { addListener() {} }, sendMessage: async () => {}, query: async () => [] },
+  tabs: { onRemoved: { addListener(fn) { tabRemovedListener = fn; } }, sendMessage: async () => {}, query: async () => [] },
   commands: { onCommand: { addListener() {} } },
   contextMenus: { onClicked: { addListener() {} }, removeAll(cb) { if (cb) cb(); }, create() {} },
   scripting: { executeScript: async () => [], insertCSS: async () => {} }
@@ -76,9 +85,10 @@ await localArea.set({
 const bg = await import('../background.js');
 
 function sendTranslate(texts, opts = {}) {
+  const url = opts.url || 'https://example.com/article';
   const sender = opts.sender !== undefined
     ? opts.sender
-    : { url: 'https://example.com/article', tab: { id: opts.tabId === undefined ? 900 : opts.tabId } };
+    : { url, tab: { id: opts.tabId === undefined ? 900 : opts.tabId, url } };
   const msg = { type: 'translate', texts, target: 'en', style: 'plain', ...(opts.msg || {}) };
   if (opts.noCache !== false) msg.noCache = true;
   return new Promise((resolve) => listener(msg, sender, resolve));
@@ -200,85 +210,218 @@ await t('整条 translate 使用统一 deadline：悬挂 fetch 到点中止且�
   }
 });
 
-console.log('\n[普通整页 / 阅读器付费预算]');
+console.log('\n[普通整页 / 阅读器两层付费预算]');
 
-await t('按 tabId 卡请求数：窗口用尽返回 budget_exhausted 且不再发 HTTP；标签页间隔离、字幕预算独立', async () => {
-  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 3, windowChars: 1000000, tabRequests: 1000, tabChars: 1000000 });
+await t('默认阈值：网页 180 / 24 万字，标签页 720 / 96 万字，无永久累计上限', async () => {
+  assert.equal(PAGE_BUDGET.windowMs, 5 * 60 * 1000);
+  assert.equal(PAGE_BUDGET.windowRequests, 180);
+  assert.equal(PAGE_BUDGET.windowChars, 240000);
+  assert.equal(PAGE_BUDGET.tabWindowRequests, 720);
+  assert.equal(PAGE_BUDGET.tabWindowChars, 960000);
+  assert.equal('tabRequests' in PAGE_BUDGET, false, '取消永久累计上限');
+  assert.equal('tabChars' in PAGE_BUDGET, false, '取消永久累计字符上限');
+});
+
+await t('按当前网页卡请求数：窗口用尽返回 budget_exhausted + scope=page + 等待时间；标签页间隔离、字幕预算独立', async () => {
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 3, windowChars: 1000000, tabWindowRequests: 1000, tabWindowChars: 1000000 });
   try {
     calls = [];
     const tabId = 910;
-    const r1 = await sendTranslate(['Budget line one.'], { tabId });
-    const r2 = await sendTranslate(['Budget line two.'], { tabId });
-    const r3 = await sendTranslate(['Budget line three.'], { tabId });
+    const r1 = await sendTranslate(['Budget line one.'], { tabId, url: 'https://example.com/p1' });
+    const r2 = await sendTranslate(['Budget line two.'], { tabId, url: 'https://example.com/p1' });
+    const r3 = await sendTranslate(['Budget line three.'], { tabId, url: 'https://example.com/p1' });
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
     assert.equal(r3.ok, false);
     assert.equal(r3.errorCode, 'budget_exhausted');
-    assert.equal(r3.error, '本页翻译请求已达本页上限，已暂停自动翻译');
+    assert.equal(r3.budgetScope, 'page');
+    assert.ok(r3.budgetRetryAfterMs > 0, '应给出预计等待时间');
+    assert.match(r3.error, /^当前网页翻译请求已达上限，已暂停自动翻译（约 \d+ (秒|分钟)后自动继续，切换网页可立即翻译）$/);
     assert.deepEqual(r3.results, [null]);
     assert.equal(calls.length, 2, '超限后不继续发请求');
 
     await settle(30);
     const saved = (await sessionArea.get('page-budget:' + tabId))['page-budget:' + tabId];
-    assert.equal(saved.requests, 2);
-    assert.ok(saved.chars > 0);
-    assert.ok(Array.isArray(saved.win) && saved.win.length === 2);
+    assert.equal(saved.v, 2);
+    assert.match(saved.pageKey, /^h1:[0-9a-f]{32}$/, '只存网址摘要，不存原文');
+    assert.equal(JSON.stringify(saved).includes('example.com'), false, '持久化里不能含原始 URL');
+    assert.equal(saved.page.win.length, 2);
+    assert.equal(saved.tab.win.length, 2);
     assert.equal(Object.keys(await sessionArea.get('subtitle-budget:' + tabId)).length, 0, '普通请求不写字幕账本');
 
-    const other = await sendTranslate(['Another tab has its own allowance.'], { tabId: 911 });
+    const other = await sendTranslate(['Another tab has its own allowance.'], { tabId: 911, url: 'https://example.com/p1' });
     assert.equal(other.ok, true);
     assert.equal(calls.length, 3);
 
     const subtitle = await sendTranslate(['Subtitle line with independent budget.'], {
-      sender: { url: 'https://www.bilibili.com/video/BV1xx411c7mD', tab: { id: tabId } },
+      sender: { url: 'https://www.bilibili.com/video/BV1xx411c7mD', tab: { id: tabId, url: 'https://www.bilibili.com/video/BV1xx411c7mD' } },
       msg: { cacheScope: 'bilibili|BV1xx411c7mD:1|en-id:en-US|en-US' }
     });
     assert.equal(subtitle.ok, true, '字幕预算与普通预算互不挪用');
     assert.equal(calls.length, 4);
     await settle(30);
     const afterSubtitle = (await sessionArea.get('page-budget:' + tabId))['page-budget:' + tabId];
-    assert.equal(afterSubtitle.requests, 2, '字幕请求不记普通页面账本');
+    assert.equal(afterSubtitle.tab.win.length, 2, '字幕请求不记普通页面账本');
   } finally {
     handler = null;
     restore();
   }
 });
 
-await t('按字符数卡预算：单条超过窗口字符上限时不发请求', async () => {
-  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 1000, windowChars: 5, tabRequests: 1000, tabChars: 1000 });
+await t('换网页（含不同 ? 参数 / SPA 切网址）立即重置网页层；刷新同网址 / 仅改 # 不重置；反复跳转仍由标签页层拦住', async () => {
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 3, windowChars: 1000000, tabWindowRequests: 5, tabWindowChars: 1000000 });
   try {
     calls = [];
-    const res = await sendTranslate(['Longer than five characters.'], { tabId: 915 });
-    assert.equal(calls.length, 0);
-    assert.equal(res.ok, false);
-    assert.equal(res.errorCode, 'budget_exhausted');
-    assert.equal(res.error, '本页翻译请求已达本页上限，已暂停自动翻译');
+    const tabId = 912;
+    // 网页 1 用完（2 次实际 HTTP + 预留 2 > 3）
+    assert.equal((await sendTranslate(['HN post 1 line 1.'], { tabId, url: 'https://news.ycombinator.com/item?id=100' })).ok, true);
+    assert.equal((await sendTranslate(['HN post 1 line 2.'], { tabId, url: 'https://news.ycombinator.com/item?id=100' })).ok, true);
+    // 刷新同一网址 & 只改 # 锚点：都不重新计数，仍然被网页层拦住
+    const reload = await sendTranslate(['HN post 1 reload.'], { tabId, url: 'https://news.ycombinator.com/item?id=100' });
+    assert.equal(reload.errorCode, 'budget_exhausted');
+    assert.equal(reload.budgetScope, 'page');
+    const hashOnly = await sendTranslate(['HN post 1 hash.'], { tabId, url: 'https://news.ycombinator.com/item?id=100#comment42' });
+    assert.equal(hashOnly.errorCode, 'budget_exhausted');
+    assert.equal(hashOnly.budgetScope, 'page');
+    assert.equal(calls.length, 2);
+
+    // 换到只有 ?id= 不同的新帖子：网页层立即重置，可立即翻译
+    const post2a = await sendTranslate(['HN post 2 line 1.'], { tabId, url: 'https://news.ycombinator.com/item?id=200' });
+    const post2b = await sendTranslate(['HN post 2 line 2.'], { tabId, url: 'https://news.ycombinator.com/item?id=200' });
+    assert.equal(post2a.ok, true);
+    assert.equal(post2b.ok, true);
+    assert.equal(calls.length, 4);
+
+    // 再切到新帖子：网页层已重置（0），但标签页层已用 4 次，再预留 2 次 > 5 → 被标签页总上限拦住
+    const post3 = await sendTranslate(['HN post 3 hits tab cap.'], { tabId, url: 'https://news.ycombinator.com/item?id=300' });
+    assert.equal(post3.ok, false);
+    assert.equal(post3.errorCode, 'budget_exhausted');
+    assert.equal(post3.budgetScope, 'tab');
+    assert.ok(post3.budgetRetryAfterMs > 0);
+    assert.match(post3.error, /^当前标签页翻译请求已达上限，已暂停自动翻译（约 \d+ (秒|分钟)后自动继续）$/);
+    assert.equal(calls.length, 4);
   } finally {
     restore();
   }
 });
 
-await t('session 里已耗尽的账本（模拟 SW 重启）：读取后仍然拦截，不发 HTTP', async () => {
-  const tabId = 920;
-  await sessionArea.set({
-    ['page-budget:' + tabId]: { requests: PAGE_BUDGET.tabRequests, chars: 0, at: Date.now(), win: [] }
-  });
+await t('同一标签页连续翻译 10 个普通网页，不触发额度错误', async () => {
   calls = [];
-  const res = await sendTranslate(['Persisted exhausted budget.'], { tabId });
-  assert.equal(calls.length, 0);
-  assert.equal(res.errorCode, 'budget_exhausted');
-  assert.equal(res.error, '本页翻译请求已达本页上限，已暂停自动翻译');
+  const tabId = 913;
+  for (let p = 1; p <= 10; p += 1) {
+    for (let k = 1; k <= 3; k += 1) {
+      const res = await sendTranslate([`Page ${p} paragraph ${k}.`], { tabId, url: `https://example.com/site-${p}/article` });
+      assert.equal(res.ok, true, `page ${p} para ${k} should succeed`);
+    }
+  }
+  assert.equal(calls.length, 30);
+});
+
+await t('iframe 计入顶层网页额度，不能各算一份，也不能绕过顶层网页层限制', async () => {
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 3, windowChars: 1000000, tabWindowRequests: 100, tabWindowChars: 1000000 });
+  try {
+    calls = [];
+    const tabId = 914;
+    const topUrl = 'https://parent.example/doc';
+    assert.equal((await sendTranslate(['Top line 1.'], { sender: { frameId: 0, url: topUrl, tab: { id: tabId, url: topUrl } } })).ok, true);
+    assert.equal((await sendTranslate(['Iframe line 1.'], { sender: { frameId: 5, url: 'https://widget.other/frame', tab: { id: tabId, url: topUrl } } })).ok, true);
+    // 顶层与 iframe 已共用 2 次，此时网页层已满；不同 iframe URL 仍归属顶层网址，必须被拦住
+    const blocked = await sendTranslate(['Second iframe line.'], { sender: { frameId: 9, url: 'https://another.widget/embed', tab: { id: tabId, url: topUrl } } });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.errorCode, 'budget_exhausted');
+    assert.equal(blocked.budgetScope, 'page');
+    assert.equal(calls.length, 2);
+  } finally {
+    restore();
+  }
+});
+
+await t('单标签页累计超过 1800 次后，滑窗滑过仍能恢复翻译（无永久累计封顶）', async () => {
+  const pageKey = pageBudgetUrlKey('https://example.com/long-lived');
+  const state = createPageBudgetState(0, null, pageKey);
+  const rule = { windowMs: 1000, windowRequests: 180, windowChars: 240000, tabWindowRequests: 720, tabWindowChars: 960000 };
+  let total = 0;
+  // 跑 12 个滑窗 × 160 次 = 1920 次（> 1800），每个滑窗滑过都能恢复
+  for (let w = 0; w < 12; w += 1) {
+    const now = w * 1100;
+    for (let i = 0; i < 160; i += 1) {
+      const res = pageBudgetReserve(state, now, { requests: 1, chars: 50 }, rule);
+      assert.equal(res.ok, true, `window ${w} req ${i} should succeed`);
+      pageBudgetSettle(state, res.entry, 1, now);
+      total += 1;
+    }
+  }
+  assert.ok(total > 1800, '累计已超 1800 次：' + total);
+  // 下一窗口依然可以继续
+  const next = pageBudgetReserve(state, 13 * 1100, { requests: 1, chars: 50 }, rule);
+  assert.equal(next.ok, true, '滑窗过后恢复翻译');
+});
+
+await t('按字符数卡预算：单条超过窗口字符上限时不发请求', async () => {
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 1000, windowChars: 5, tabWindowRequests: 1000, tabWindowChars: 1000 });
+  try {
+    calls = [];
+    const res = await sendTranslate(['Longer than five characters.'], { tabId: 915, url: 'https://example.com/chars' });
+    assert.equal(calls.length, 0);
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, 'budget_exhausted');
+    assert.equal(res.budgetScope, 'page');
+    assert.equal(res.budgetRetryAfterMs, 0, '单条超过整窗字符上限，等待滑窗也不能满足');
+    assert.equal(res.error, '当前网页翻译请求已达上限，已暂停自动翻译');
+  } finally {
+    restore();
+  }
+});
+
+await t('session 里已耗尽的两层账本（模拟 SW 重启）：同页拦住网页层、换页仍拦住标签页层；关标签页后两层一起清掉', async () => {
+  const tabId = 920;
+  const now = Date.now();
+  const urlA = 'https://example.com/sw-a';
+  const urlB = 'https://example.com/sw-b';
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 3, windowChars: 1000000, tabWindowRequests: 4, tabWindowChars: 1000000 });
+  try {
+    await sessionArea.set({
+      ['page-budget:' + tabId]: {
+        v: 2,
+        pageKey: pageBudgetUrlKey(urlA),
+        page: { at: now, win: [{ t: now, r: 1, c: 20 }, { t: now, r: 1, c: 20 }] },
+        tab: { at: now, win: [{ t: now, r: 1, c: 20 }, { t: now, r: 1, c: 20 }, { t: now, r: 1, c: 20 }] }
+      }
+    });
+    calls = [];
+    // 同页（urlA）：page 有 2（2+2>3）且 tab 有 3（3+2>4）→ tab 优先拦截
+    const same = await sendTranslate(['Persisted same page.'], { tabId, url: urlA });
+    assert.equal(calls.length, 0);
+    assert.equal(same.errorCode, 'budget_exhausted');
+    assert.equal(same.budgetScope, 'tab');
+
+    // 换页（urlB）：page 清零，但 tab 仍有 3（3+2>4）→ 仍被标签页层拦住
+    const otherPage = await sendTranslate(['Persisted new page.'], { tabId, url: urlB });
+    assert.equal(calls.length, 0);
+    assert.equal(otherPage.errorCode, 'budget_exhausted');
+    assert.equal(otherPage.budgetScope, 'tab');
+
+    // 关闭标签页：清掉内存和 session 里的两层账本
+    tabRemovedListener(tabId);
+    await settle(20);
+    assert.equal(Object.keys(await sessionArea.get('page-budget:' + tabId)).length, 0, '关标签页后清掉 session 账本');
+    const fresh = await sendTranslate(['Fresh after tab closed.'], { tabId, url: urlB });
+    assert.equal(fresh.ok, true);
+    assert.equal(calls.length, 1);
+  } finally {
+    restore();
+  }
 });
 
 await t('预算耗尽时缓存结果照常返回，只有未命中的部分失败', async () => {
   calls = [];
   const seed = 'Cache seed sentence about budgets.';
-  const first = await sendTranslate([seed], { tabId: 925, noCache: false });
+  const first = await sendTranslate([seed], { tabId: 925, noCache: false, url: 'https://example.com/cache' });
   assert.equal(first.ok, true);
   assert.equal(calls.length, 1);
-  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 0, windowChars: 0 });
+  const restore = savePolicy(PAGE_BUDGET, { windowRequests: 0, windowChars: 0, tabWindowRequests: 100, tabWindowChars: 100000 });
   try {
-    const res = await sendTranslate([seed, 'Uncached sentence at the budget limit.'], { tabId: 925, noCache: false });
+    const res = await sendTranslate([seed, 'Uncached sentence at the budget limit.'], { tabId: 925, noCache: false, url: 'https://example.com/cache' });
     assert.equal(res.ok, true);
     assert.equal(res.results[0], 'English translation of ' + seed);
     assert.equal(res.results[1], null);
