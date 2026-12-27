@@ -893,13 +893,11 @@ copy(JSON.stringify(__DT.inspectTextStyle('异常中文', 20), null, 2))
 
 ---
 
-## 14. 本版技术记录（0.19.4）
+## 14. 本版技术记录（0.19.5）
 
-- 网页额度改为两层 5 分钟滑动窗口（当前网页 `180 次 / 240,000 字`，按顶层 URL 去掉 `#hash` 保留 `?query` 后的哈希摘要归零；整个标签页 `720 次 / 960,000 字` 替代永久累计上限），`iframe` 归入顶层页面，持久化于 `chrome.storage.session`；额度滑出后内容脚本每窗口最多自动续翻一次，SPA 非 `#hash` 换页即时解锁，字幕额度保持独立不变。
-- `content/dom.js` 放宽链接换序与边界包装识别（单链接样式壳整体移动，多链接或含正文外壳继续保守保留）；基于单元自身 `map.chars` 为含块级兄弟的局部混排段与双链接行补全 `<kN><fN>` 标记；识别 `display: contents` 及包裹块级/网格子元素的内联透明链接壳按字段拆分卡片；跳过绝对定位且宽高 ≤ 1px 且被裁剪的视觉隐藏读屏元素（保留 `opacity: 0` / `visibility: hidden`）；`safeSlot` / `styleSafeSlot` 不再爬出覆盖整段的单个 `<a>`，防止仅译文写入清空原链接。
-- 失败提示按类别给出具体原因，滚动补译首次失败按类别去重提示一次；弹窗补齐 `outputFailed` 胶囊、具体原因与错误状态点，并同步补全 `lib/i18n.js` 英文映射。
-- `background.js` 行内格式校验仅 `<fN>` 损坏且 `<kN>` 完整时本地剥离 `<fN>` 降级显示（0 额外请求、不进缓存）；其余输出或结构异常仅对出错单段补译最多 1 次（计入现有额度与 deadline，同批连续 2 次补译失败即止）；语言守卫纳入已译写的可变链接标签，并排除括号内原样保留的原文拉丁学名/术语，同时放行名单、技术词表、CLI 命令、URL 与标识符原样保留。
-- 补齐单元测试、离线自检与真实 Chrome/Edge E2E（含两层额度滑窗/换页/SPA/自动续翻、弹窗 `outputFailed`、行内降级与单段补译计数），并在真实 `deepseek-v4-flash` 下复测 Wikipedia Fox、GitHub、arXiv、BBC News 及桌面 `Alt+A` 快捷键。
+- `content/main.js` 新增 `pendingBudgetResume` 标志：当额度恢复定时器到点时若恰好处于 `running` 状态，随后的增量续扫会透传 `isBudgetResume: true`，保证成功恢复后正确重置 `budgetResumeUsed`；恢复定时器余量从 `+50ms` 放宽至 `+200ms`；`clearBudgetFailures()` 同步清理 `budget:*` 静默提示去重键，避免同页后续窗口再次受限时不再提示。
+- `content/dom.js` `breaksFlow()` 直接复用 `wrapsStructural()`（移除多余的 `display: contents` 前置条件），与 `shouldDescend()` 保持对称，修复正文文本与包裹块级/网格子元素的内联 `<a>` 混排时的段落切分。
+- `lib/lang-guard.js` `stripVerbatimParens()` 收紧为仅剥离长度 `<= 64` 字符、不超过 8 个词且不含句末标点（`[.!?]`）的原文括号术语，保留对拉丁学名/短术语的兼容，同时堵住整句英文括号回显漏判。
 
 ## 15. 专业翻译引擎
 
