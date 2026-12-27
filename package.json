@@ -1,6 +1,6 @@
 {
   "name": "rimefox-extension",
-  "version": "0.19.3",
+  "version": "0.19.4",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
